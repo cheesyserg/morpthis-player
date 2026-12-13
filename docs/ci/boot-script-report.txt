@@ -7,8 +7,6 @@
    logo.jpeg
    logo1.jpeg
    logo2.jpeg
-   logo_space.jpeg
-   logo_travelling.jpeg
 -- the script as it goes into the image:
    #!/bin/sh
    
@@ -26,11 +24,30 @@
    	echo "Wait display... "
    
    # --- morpthis boot screen choice (added by the firmware packer) ---
-   boot_raw=$(nanddump -q -s 0x20000 -l 14 /dev/mtd5 -a 2>/dev/null)
-   boot_sel=${boot_raw#* }
+   boot_raw=$(nanddump -q -s 0x20000 -l 64 /dev/mtd5 -a 2>/dev/null)
+   boot_rest=${boot_raw#* }
+   boot_sel=${boot_rest%% *}
    echo "sel=$boot_sel raw=$boot_raw" > /tmp/.bootlogo_trace 2>/dev/null
-   if [ "$boot_sel" = "logo:2" ] && [ -f /etc/logo_space.jpeg ]; then cmd_jpeg_display /etc/logo_space.jpeg && { echo "drawn=space" >> /tmp/.bootlogo_trace; boot_drawn=1; cmd_jpeg_display() { :; }; }; fi
-   if [ "$boot_sel" = "logo:3" ] && [ -f /etc/logo_travelling.jpeg ]; then cmd_jpeg_display /etc/logo_travelling.jpeg && { echo "drawn=travelling" >> /tmp/.bootlogo_trace; boot_drawn=1; cmd_jpeg_display() { :; }; }; fi
+   if [ "$boot_sel" = "logo:2" ]; then
+       boot_size=${boot_raw#*size:}
+       boot_size=${boot_size%% *}
+       case "$boot_size" in
+           ''|*[!0-9]*) boot_size= ;;
+       esac
+       if [ -n "$boot_size" ] && [ "$boot_size" -gt 0 ] && [ "$boot_size" -le 57344 ]; then
+           nanddump -q -s 0x22000 -l "$boot_size" /dev/mtd5 -a > /tmp/.bootscreen.jpg 2>/dev/null
+           if [ -s /tmp/.bootscreen.jpg ]; then
+               # The vendor's display command is not trusted to return 0 on
+               # success -- the stock script never looks at its status -- so the
+               # picture is drawn, the stock chain is shadowed, and the trace is
+               # written regardless of what the command returns.
+               cmd_jpeg_display /tmp/.bootscreen.jpg
+               echo "drawn=custom" >> /tmp/.bootlogo_trace
+               boot_drawn=1
+               cmd_jpeg_display() { :; }
+           fi
+       fi
+   fi
    [ -n "$boot_drawn" ] || echo "drawn=stock-chain" >> /tmp/.bootlogo_trace 2>/dev/null
    # --- end morpthis boot screen choice ---
        theme=$(nanddump -q -s 0x20000 -l 7 /dev/mtd5 -a)
@@ -54,4 +71,7 @@
        ;;
        *)
            exit 1
+   esac
+   
+   exit 0
 
