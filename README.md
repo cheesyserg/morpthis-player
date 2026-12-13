@@ -64,7 +64,7 @@ The package builder replaces the stock `xImage` with the pinned zram kernel only
 
 ## Kernel
 
-The image ships the TempoTec V1 kernel refresh from [Compás firmware](https://github.com/Starnished66/compas-firmware): the stock kernel's version (`4.4.94+`) rebuilt from Ingenic's X1600 SDK with the [hiby-custom-kernel](https://github.com/Jepl4r/hiby-custom-kernel) patches, compressed RAM swap added (24 MiB zram, LZ4) and the stock device tree kept byte for byte. Its pin, configuration, build kit and the Morpthis kernel modules live in [morpthis-kernel](https://github.com/cheesyserg/morpthis-kernel).
+The image ships the TempoTec V1 kernel refresh from [Compás firmware](https://github.com/Starnished66/compas-firmware): the stock kernel's version (`4.4.94+`) rebuilt from Ingenic's X1600 SDK with the [hiby-custom-kernel](https://github.com/Jepl4r/hiby-custom-kernel) patches and compas-kernel's USB DAC feedback patch, compressed RAM swap added (24 MiB zram, LZ4) and the stock device tree kept byte for byte. Its pin, configuration, build kit and the Morpthis kernel modules live in [morpthis-kernel](https://github.com/cheesyserg/morpthis-kernel).
 
 - `morpthis-packer/fetch_v1_kernel.sh` downloads it and checks it against `morpthis-packer/kernel/tempotec_v1.json`.
 - `morpthis_firmware_packer.sh` refuses it unless the hash and size are the pinned ones, it is a valid Linux/MIPS uImage no larger than the stock kernel, and its device tree is the one in the stock kernel of the image being repacked. It then writes the new kernel chain and installs the swap hook (`S31morpthis_zram`). `MORPTHIS_STOCK_KERNEL=1` keeps the stock kernel instead.
