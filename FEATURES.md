@@ -94,9 +94,10 @@
   "Add hidden network" at the foot of the Wi-Fi page takes a name and
   passphrase typed by hand (blank for an open network) and probes for the
   network by name, since it never appears in the scan list.
-- **Wi-Fi transfer** - a browser on the same network gets the card: upload
-  files and whole folders, rename, move, delete, download, show hidden files.
-  Reachable at `morpthis-transfer.local`.
+- **Wi-Fi transfer** - a file manager on the same network gets the card: point
+  its FTP client at the player, port 21, anonymous, and upload files and whole
+  folders, rename, move, delete and download. Reachable at
+  `ftp://morpthis-transfer.local`, or at the address the page prints.
 - **SonixLink** - a control protocol for a phone: the phone fetches the index
   once and queries it locally instead of paging over the wire. Playback state,
   queue, favourites, artwork and commands.

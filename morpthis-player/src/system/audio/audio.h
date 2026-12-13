@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum {
 	AUDIO_CMD_NONE,
@@ -226,6 +227,37 @@ bool audio_output_is_bluetooth(void);
 // finished. Registered by airplay.c; nothing else has the problem (the
 // emulator holds the output only while its own screen is up).
 void audio_set_external_release_cb(bool (*cb)(void));
+
+// ---------------------------------------------------------------------------
+// The effects chain, for audio this file did not decode
+// ---------------------------------------------------------------------------
+//
+// USB DAC mode hands the player the host's words straight off /dev/uac_sa, and
+// without these two the equalizer, MSEB, the parametric, soundfield, crossfeed,
+// mono and balance did nothing there at all: the pages moved, the sound did not.
+//
+// The chain is exactly the one local playback runs, with the three stages that
+// belong to a decoded file left out -- ReplayGain (a per-track measurement),
+// the speed stretch and the volume fade. Applied in that order, which is the
+// order the playback thread uses:
+//
+//     eq -> soundfield -> crossfeed -> mono -> balance
+//
+// Frames are interleaved signed 32-bit, left-justified: 24-bit samples in the
+// top 24 bits of the word, which is what the DAC's PCM path takes. See
+// eq_process_s32() for what that means for a true 32-bit source.
+//
+// Audio thread only, and one thread at a time: the filters' state is shared
+// with local playback's, so the two must never run together. USB DAC mode stops
+// local playback before it opens the output, which is what keeps that true.
+void audio_dsp_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
+
+// Forgets the chain's state -- every filter's delay line, crossfeed's delay
+// line, both pre-gains -- without touching a single setting. For the moments
+// when the stream changes underneath it: the start of a track, a seek, the USB
+// DAC output opening or moving to a new rate. What is held in there belongs to
+// the previous stream and is heard as its tail, or as a click at the seam.
+void audio_dsp_reset(void);
 
 bool audio_external_begin(int sample_rate, int channels, int bits);
 

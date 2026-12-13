@@ -2629,6 +2629,13 @@ static void play_wav_file(const char *filepath) {
 	playback_status = (audio_command == AUDIO_CMD_PAUSE) ? AUDIO_STATUS_PAUSED : AUDIO_STATUS_PLAYING;
 	pthread_mutex_unlock(&audio_mutex);
 
+	// New track, clean start -- the same two lines the decoded path runs, and
+	// for the same reason: the crossfeed delay line and the filters' state are
+	// still holding the previous track, and both are audible over a quiet
+	// opening.
+	crossfeed_reset();
+	eq_reset_state();
+
 	// The previous track's PCM when it stayed open and suits this one, as on
 	// the decoded path.
 	snd_pcm_uframes_t period_size;
@@ -3205,8 +3212,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 	// New track, clean start: the crossfeed delay line still holds half a
 	// millisecond of the previous one, which would be audible over a quiet
-	// opening.
+	// opening -- and the filters hold the last few samples of it for the same
+	// reason, over a longer window still.
 	crossfeed_reset();
+	eq_reset_state();
 
 	// DoP: the frames are DSD bits with a marker byte the DAC watches for, not
 	// audio. Nothing in the chain may touch them -- see decoder_passthrough().
@@ -3453,6 +3462,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// the point just left, which without this is heard crossing from
 			// one ear to the other.
 			crossfeed_reset();
+			// ...and for the filters' state, which held the same point and
+			// would ring it out over the new one.
+			eq_reset_state();
 			if (decim_factor > 1) {
 				decimate_reset(&decim);
 			}
@@ -4624,6 +4636,41 @@ void audio_get_output_device(char *out, size_t out_size) {
 	pthread_mutex_lock(&output_lock);
 	snprintf(out, out_size, "%s", output_pcm);
 	pthread_mutex_unlock(&output_lock);
+}
+
+// ---------------------------------------------------------------------------
+// The effects chain for audio this file did not decode -- USB DAC mode
+//
+// The same modules in the same order as the playback thread's own s32 branch,
+// with the three stages that only mean anything for a decoded file left out:
+// ReplayGain is a per-track measurement, the speed stretch needs a known frame
+// count ahead of it, and the fade belongs to the playback thread's own start and
+// end of one of its tracks. Somebody else's stream has none of those.
+//
+// Everything here works in whole frames; a partial frame at the end of a read is
+// left to audio_external_write(), which counts frames and drops the remainder
+// itself.
+// ---------------------------------------------------------------------------
+
+void audio_dsp_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate) {
+	if (!frames || frame_count <= 0 || channels <= 0 || sample_rate <= 0) {
+		return;
+	}
+
+	// The stock order, and the reason for it: the tone shaping first, then the
+	// width, then crossfeed (which pulls back inside the head what soundfield
+	// pushed out), then mono, and balance last as the final word on what reaches
+	// each ear.
+	eq_process_s32(frames, frame_count, channels, sample_rate);
+	soundfield_process_s32(frames, frame_count, channels);
+	crossfeed_process_s32(frames, frame_count, channels, sample_rate);
+	mono_process_s32(frames, frame_count, channels);
+	balance_process_s32(frames, frame_count, channels);
+}
+
+void audio_dsp_reset(void) {
+	eq_reset_state();
+	crossfeed_reset();
 }
 
 // ---------------------------------------------------------------------------

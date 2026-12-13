@@ -1,16 +1,22 @@
 #include "adb.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "src/gui/shell/gui.h"
 #include "src/system/core/config.h"
 #include "src/system/core/debug.h"
 #include "src/system/device/system.h"
@@ -270,7 +276,10 @@ static bool adb_bind_udc(void) {
 // reader's gadget exists, and is exactly when the firmware's script gives up.
 static bool configfs_is_ours(void) { return access("/sys/kernel/config/usb_gadget", F_OK) == 0; }
 
-static bool adb_gadget_start(void) {
+// Builds the configfs gadget and mounts the functionfs adbd writes its
+// descriptors into. No daemon and no controller: what is left to do with them
+// is the callers' business (see adb_gadget_start()).
+static void adb_gadget_build(void) {
 	char cmd[2048];
 
 	// The same descriptors the firmware's own script writes.
@@ -300,48 +309,6 @@ static bool adb_gadget_start(void) {
 
 	int rc = system(cmd);
 	printf("adb: gadget setup -> %d\n", rc);
-
-	// adbd writes the functionfs descriptors, and the gadget can only be bound to
-	// the controller once they exist: start adbd, wait for it, then bind. The
-	// firmware leaves that bind to adbserver.sh, so nothing does it when the
-	// daemon is started directly.
-	// Forked twice, and the middle one is waited for right here. adbd must not
-	// be a child of the player: nothing here collects it, so the entry a killed
-	// adbd leaves behind still carries the name process_running() reads. The
-	// second fork hands adbd to init, which does collect it, and there is
-	// nothing left to mistake for a running daemon.
-	//
-	// setsid() goes in the middle child, so adbd ends up in a session it does
-	// not lead: it outlives the player and takes none of its signals, and
-	// cannot pick up a controlling terminal either.
-	pid_t pid = fork();
-	if (pid < 0) {
-		perror("adb: fork");
-		return false;
-	}
-	if (pid == 0) {
-		setsid();
-		if (fork() == 0) {
-			execl("/usr/bin/adbd", "adbd", (char *)NULL);
-			execlp("adbd", "adbd", (char *)NULL);
-			_exit(127);
-		}
-		_exit(0);
-	}
-	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
-	}
-
-	for (int i = 0; i < 20 && !adb_is_running(); i++) {
-		usleep(100 * 1000);
-	}
-
-	// Not `adb_is_running()` alone, which is what this used to answer: the
-	// daemon can be up while the gadget never reached the controller, and then
-	// the switch reads on, the card reader stays off and the host sees nothing.
-	bool bound = adb_bind_udc();
-	printf("adb: gadget %s, adbd %s\n", bound ? "bound" : "NOT bound", adb_is_running() ? "running" : "not running");
-
-	return bound && adb_is_running();
 }
 
 // Waits for adbd to be gone. True when it is.
@@ -353,6 +320,264 @@ static bool wait_until_adbd_gone(int ms) {
 		usleep(100 * 1000);
 	}
 	return !adb_is_running();
+}
+
+// Runs adbd, and waits for what it is told to wait for.
+//
+// The daemon writes the functionfs descriptors itself, and the gadget can only
+// be bound to the controller once they exist: start adbd, wait for it, then
+// bind. The firmware leaves that bind to adbserver.sh, so nothing does it when
+// the daemon is started directly.
+//
+// Forked twice, and the middle one is waited for right here. adbd must not be a
+// child of the player: nothing here collects it, so the entry a killed adbd
+// leaves behind still carries the name process_running() reads. The second fork
+// hands adbd to init, which does collect it, and there is nothing left to
+// mistake for a running daemon.
+//
+// setsid() goes in the middle child, so adbd ends up in a session it does not
+// lead: it outlives the player and takes none of its signals, and cannot pick
+// up a controlling terminal either.
+//
+#define ADB_TCP_PROPERTY "service.adb.tcp.port"
+#define ADB_TCP_PORT_DEFAULT 5555
+// How long a daemon that should be listening is given to be. adbd binds the
+// socket late in its startup, after the property, the key and the functionfs.
+#define ADB_TCP_WAIT_MS 2000
+
+// `tcp_port` travels in the child's environment as well as in the property, in
+// both spellings this firmware's adbd could be reading, so whichever of the
+// three it consults finds the same answer. `port_args` asks for the port on the
+// command line instead -- the retry in adb_tcp_start_locked() -- for an adbd
+// that reads neither.
+static void adb_spawn_daemon(int tcp_port, bool port_args) {
+	char value[16];
+	snprintf(value, sizeof(value), "%d", tcp_port);
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("adb: fork");
+		return;
+	}
+	if (pid == 0) {
+		setsid();
+		if (fork() == 0) {
+			if (tcp_port > 0) {
+				setenv(ADB_TCP_PROPERTY, value, 1);
+				setenv("ADB_TCP_PORT", value, 1);
+				setenv("SERVICE_ADB_TCP_PORT", value, 1);
+			}
+			if (port_args && tcp_port > 0) {
+				execl("/usr/bin/adbd", "adbd", "-a", "-p", value, (char *)NULL);
+				execlp("adbd", "adbd", "-a", "-p", value, (char *)NULL);
+			} else {
+				execl("/usr/bin/adbd", "adbd", (char *)NULL);
+				execlp("adbd", "adbd", (char *)NULL);
+			}
+			_exit(127);
+		}
+		_exit(0);
+	}
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+	}
+}
+
+// The twenty hundred-millisecond steps the USB path has always given adbd to
+// appear. True when it did.
+static bool adb_wait_daemon(void) {
+	for (int i = 0; i < 20 && !adb_is_running(); i++) {
+		usleep(100 * 1000);
+	}
+	return adb_is_running();
+}
+
+// Ask adbd to go, and insist if it does not. Split out for the paths that
+// restart it -- a daemon started for USB alone never reads the TCP property --
+// and that must not take the gadget apart under it.
+static void adb_stop_daemon(void) {
+	int rc = system("killall adbserver.sh 2>/dev/null; killall adbd 2>/dev/null");
+	(void)rc;
+	if (!wait_until_adbd_gone(2000)) {
+		fprintf(stderr, "adb: adbd did not exit on its own, killing it\n");
+		rc = system("killall -9 adbd 2>/dev/null");
+		(void)rc;
+		wait_until_adbd_gone(2000);
+	}
+}
+
+// The gadget off the one USB controller, nothing more.
+static void adb_udc_unbind(void) {
+	int rc = system("[ -d " ADB_GADGET " ] && echo '' > " ADB_GADGET "/UDC 2>/dev/null");
+	(void)rc;
+}
+
+// The descriptors, once nobody holds them. The lazy unmount is the fallback for
+// a kernel thread that has not finished letting go: without it a stuck mount
+// point would keep the next start from ever working.
+static void adb_gadget_teardown(void) {
+	int rc = system("umount " ADB_FFS_DIR " 2>/dev/null || umount -l " ADB_FFS_DIR " 2>/dev/null; "
+					"if [ -d " ADB_GADGET " ]; then "
+					"rm -f " ADB_GADGET "/configs/c.1/ffs.adb; "
+					"rmdir " ADB_GADGET "/functions/ffs.adb 2>/dev/null; fi");
+	(void)rc;
+}
+
+// ---------------------------------------------------------------------------
+// ADB over TCP
+//
+// The same daemon, told to listen on a socket as well as (or instead of) the
+// USB functionfs. It decides that at startup from the Android property
+// service.adb.tcp.port, so the property has to be in place before adbd is
+// forked; a daemon already running has to be replaced, not talked to.
+//
+// The truth about whether it is listening is a connect to 127.0.0.1: one
+// nonblocking socket, no /proc, and it answers the question the other machine
+// is about to ask.
+// ---------------------------------------------------------------------------
+
+// Whether something accepts on that port. Nonblocking, and then a short select:
+// on loopback a live port accepts at once and a dead one refuses at once, so
+// the wait almost never happens -- and when it does, this can be the interface
+// thread's poll.
+static bool adb_port_listening(int port) {
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return false;
+	}
+
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags >= 0) {
+		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	}
+
+	bool open = connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+	if (!open && (errno == EINPROGRESS || errno == EALREADY)) {
+		fd_set writable;
+		FD_ZERO(&writable);
+		FD_SET(fd, &writable);
+		struct timeval wait = {0, 100 * 1000};
+		open = select(fd + 1, NULL, &writable, NULL, &wait) > 0;
+		if (open) {
+			int err = 0;
+			socklen_t len = sizeof(err);
+			open = getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+		}
+	}
+	close(fd);
+	return open;
+}
+
+// Gives the daemon up to `ms` to start accepting.
+static bool adb_wait_port(int port, int ms) {
+	for (int waited = 0; waited < ms; waited += 100) {
+		if (adb_port_listening(port)) {
+			return true;
+		}
+		usleep(100 * 1000);
+	}
+	return adb_port_listening(port);
+}
+
+// The property adbd reads at startup, written with the firmware's own setprop
+// when there is one: the property service is where adbd looks, and an
+// environment variable is only a guess at what this adbd understands. Port 0
+// writes the empty value, which is how the property is cleared again.
+static void adb_set_tcp_property(int port) {
+	static const char *const tools[] = {"/system/bin/setprop", "/usr/bin/setprop"};
+	char value[16] = "";
+	if (port > 0) {
+		snprintf(value, sizeof(value), "%d", port);
+	}
+
+	const char *tool = NULL;
+	for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]) && !tool; i++) {
+		if (access(tools[i], X_OK) == 0) {
+			tool = tools[i];
+		}
+	}
+	if (!tool) {
+		fprintf(stderr, "adb: no setprop on this firmware; %s only reaches adbd through its environment\n",
+				ADB_TCP_PROPERTY);
+		return;
+	}
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("adb: fork");
+		return;
+	}
+	if (pid == 0) {
+		execl(tool, "setprop", ADB_TCP_PROPERTY, value, (char *)NULL);
+		_exit(127);
+	}
+	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+	}
+}
+
+static void adb_clear_tcp_property(void) { adb_set_tcp_property(0); }
+
+int adb_tcp_port(void) {
+	long port = config_get_int("system", "adb_tcp_port", ADB_TCP_PORT_DEFAULT);
+	return (port > 0 && port <= 65535) ? (int)port : ADB_TCP_PORT_DEFAULT;
+}
+
+// The same number, written into the file. A developer option that lives in the
+// config is one that can be changed from the device with a text editor, and a
+// file that only ever holds the defaults it was born with is not that. Called
+// from the threads that own the config, never from the apply thread.
+static int adb_tcp_port_remember(void) {
+	int port = adb_tcp_port();
+	config_set_int("system", "adb_tcp_port", port);
+	config_save();
+	return port;
+}
+
+bool adb_tcp_listening(void) { return adb_port_listening(adb_tcp_port()); }
+
+// Starts adbd for the modes asked for and, with `bind_udc`, puts its gadget on
+// the controller. That last part is the whole difference between the two
+// switches: USB ADB needs the controller, a wireless-only daemon must not have
+// it -- the card reader keeps it (see usb.h).
+//
+// The gadget and its functionfs are built either way: adbd writes its
+// descriptors into them and wants somewhere to write.
+static bool adb_gadget_start(int tcp_port, bool bind_udc) {
+	adb_gadget_build();
+
+	bool serving = tcp_port > 0 && adb_is_running() && adb_port_listening(tcp_port);
+	if (tcp_port > 0 && !serving) {
+		// A daemon started for USB alone never noticed the property, so it is
+		// replaced rather than talked to.
+		adb_set_tcp_property(tcp_port);
+		adb_stop_daemon();
+		adb_spawn_daemon(tcp_port, !bind_udc);
+		adb_wait_daemon();
+	} else if (tcp_port == 0) {
+		adb_spawn_daemon(0, false);
+		adb_wait_daemon();
+	}
+
+	if (!bind_udc) {
+		// Wireless only. adbd on some firmware binds its own gadget the moment
+		// its endpoints open (the R1 runs /sbin/usb_adb_enable.sh); that is the
+		// card reader's controller and it is not ours to keep.
+		adb_udc_unbind();
+		return adb_is_running();
+	}
+
+	// Not `adb_is_running()` alone, which is what this used to answer: the
+	// daemon can be up while the gadget never reached the controller, and then
+	// the switch reads on, the card reader stays off and the host sees nothing.
+	bool bound = adb_bind_udc();
+	printf("adb: gadget %s, adbd %s\n", bound ? "bound" : "NOT bound", adb_is_running() ? "running" : "not running");
+
+	return bound && adb_is_running();
 }
 
 // Taking ADB down, in the order the pieces will actually let go.
@@ -370,27 +595,13 @@ static bool wait_until_adbd_gone(int ms) {
 // gone take the descriptors apart.
 static void adb_gadget_stop(void) {
 	// 1. Off the controller. Nothing is being carried over USB after this.
-	int rc = system("[ -d " ADB_GADGET " ] && echo '' > " ADB_GADGET "/UDC 2>/dev/null");
-	(void)rc;
+	adb_udc_unbind();
 
 	// 2. Ask, then insist.
-	rc = system("killall adbserver.sh 2>/dev/null; killall adbd 2>/dev/null");
-	(void)rc;
-	if (!wait_until_adbd_gone(2000)) {
-		fprintf(stderr, "adb: adbd did not exit on its own, killing it\n");
-		rc = system("killall -9 adbd 2>/dev/null");
-		(void)rc;
-		wait_until_adbd_gone(2000);
-	}
+	adb_stop_daemon();
 
-	// 3. Now nobody holds the descriptors. The lazy unmount is the fallback
-	// for a kernel thread that has not finished letting go: without it a
-	// stuck mount point would keep the next start from ever working.
-	rc = system("umount " ADB_FFS_DIR " 2>/dev/null || umount -l " ADB_FFS_DIR " 2>/dev/null; "
-				"if [ -d " ADB_GADGET " ]; then "
-				"rm -f " ADB_GADGET "/configs/c.1/ffs.adb; "
-				"rmdir " ADB_GADGET "/functions/ffs.adb 2>/dev/null; fi");
-	(void)rc;
+	// 3. Now nobody holds the descriptors.
+	adb_gadget_teardown();
 
 	printf("adb: off, adbd %s\n", adb_is_running() ? "STILL ALIVE" : "gone");
 
@@ -405,20 +616,37 @@ static void adb_gadget_stop(void) {
 // controller. Serialised, the second tap lands after the first.
 static pthread_mutex_t apply_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static bool adb_apply(bool enabled) {
-	pthread_mutex_lock(&apply_lock);
+// What the two switches ask for, as last set: read by usb.c's watcher thread,
+// which must not go through the config (it is not made for two threads).
+static volatile bool wanted;	  // USB ADB
+static volatile bool tcp_wanted;  // ADB over TCP
 
-	// One USB controller, one gadget at a time: hand it over before adbd
-	// starts, take it back once adbd is gone (see usb.h).
-	if (enabled) {
-		usb_gadget_yield_to_adb();
+bool adb_switched_on(void) { return wanted; }
 
-		bool started = configfs_is_ours() ? adb_gadget_start()	  // the firmware's script would refuse; see above
-										  : run_script(adb_script(), "start");
-		pthread_mutex_unlock(&apply_lock);
-		return started;
-	}
+bool adb_tcp_get_enabled(void) { return tcp_wanted; }
 
+// What a start that never came up owes the user: a line saying so, and the
+// switch put back the way it was. On the interface thread, because the config
+// is not made for two threads and this is reached from the apply one.
+static void adb_tcp_failed_cb(void *unused) {
+	(void)unused;
+	adb_tcp_record(false);
+	gui_notify_popup("devoptions_adb_wireless_failed");
+}
+
+// Remembers the wireless choice. Read back by the row, so a failed start has to
+// come through here rather than leave the switch on for nothing. Interface
+// thread (or the main thread at startup) only: two threads in the config is
+// what usb.c's watcher avoids by reading flags instead.
+static void adb_tcp_record(bool enabled) {
+	tcp_wanted = enabled;
+	config_set_bool("system", "adb_tcp", enabled);
+	config_save();
+}
+
+// The whole stop, in the order the pieces let go: the daemon and the gadget,
+// then the controller back to the card reader and the card back to the player.
+static bool adb_stop_locked(void) {
 	bool ok;
 	if (access(ADB_GADGET, F_OK) == 0) {
 		adb_gadget_stop();
@@ -435,6 +663,169 @@ static bool adb_apply(bool enabled) {
 	// nobody left to put it back. Ask the storage layer to look.
 	storage_recheck_card();
 
+	return ok;
+}
+
+// Wireless ADB on, under apply_lock.
+//
+// With the USB switch on there is one daemon for the two: its gadget comes off
+// the controller, it is started again with the port set, and the gadget goes
+// back on. With the USB switch off the gadget and its functionfs are built and
+// mounted -- adbd writes its descriptors into them -- and the controller is
+// left alone for the card reader.
+static bool adb_tcp_start_locked(int port) {
+	bool usb = wanted;
+
+	if (!configfs_is_ours()) {
+		// The old android_usb gadget, or no configfs at all: there is nothing
+		// here to hang a second daemon on, and the firmware's own script has no
+		// way to be told about a port.
+		fprintf(stderr, "adb: no configfs gadget to hang a wireless daemon on\n");
+		return false;
+	}
+
+	if (usb) {
+		// One controller, one gadget, and the daemon being replaced is holding
+		// it (see usb.h).
+		usb_gadget_yield_to_adb();
+		adb_udc_unbind();
+	}
+
+	bool started = adb_gadget_start(port, usb);
+	bool listening = started && adb_wait_port(port, ADB_TCP_WAIT_MS);
+
+	if (!listening && !usb) {
+		// Nothing here to break, so one more try: an adbd that reads neither the
+		// property nor the environment usually takes the port on its command
+		// line. Not when USB ADB is wanted as well -- a daemon that has to be
+		// fought with would take the USB side down with it, and a wireless
+		// switch that stays off is the smaller loss.
+		fprintf(stderr, "adb: nothing listening on %d after %d ms, retrying without -a -p\n", port, ADB_TCP_WAIT_MS);
+		adb_stop_daemon();
+		adb_spawn_daemon(port, false);
+		adb_wait_daemon();
+		listening = adb_wait_port(port, ADB_TCP_WAIT_MS);
+		// Same reason as in adb_gadget_start(): the daemon may put its gadget
+		// on the controller by itself, and the reader is what should have it.
+		adb_udc_unbind();
+	}
+
+	if (listening) {
+		printf("adb: listening on %d\n", port);
+	} else {
+		fprintf(stderr, "adb: adbd is not listening on %d\n", port);
+	}
+	return listening;
+}
+
+// Wireless ADB off, under apply_lock. The property goes first, so an adbd that
+// outlives this does not come back listening.
+static bool adb_tcp_stop_locked(void) {
+	adb_clear_tcp_property();
+
+	if (!wanted) {
+		// Nobody wants a daemon at all: the whole stop, controller handed back.
+		return adb_stop_locked();
+	}
+
+	// USB ADB stays on. The daemon is replaced without the port and its gadget
+	// goes back on the controller -- the start the USB switch does, minus the
+	// port.
+	adb_stop_daemon();
+	usb_gadget_yield_to_adb();
+	return configfs_is_ours() ? adb_gadget_start(0, true) : run_script(adb_script(), "start");
+}
+
+// A wireless start that never came up: the saved flag goes back off, because a
+// switch left on for a listener that is not there is a lie, and whatever the
+// USB switch asks for is put back -- a failed start here is not a failed start
+// there. Under apply_lock.
+static void adb_tcp_start_failed_locked(void) {
+	// The property outlives the attempt that set it, and any adbd started later
+	// -- the USB one included -- would read it and come up listening on a port
+	// this switch says is off.
+	adb_clear_tcp_property();
+	// The flag first, and here: the row reads it on a 700 ms poll and must stop
+	// showing a listener that is not there before the interface thread gets
+	// round to the file.
+	tcp_wanted = false;
+
+	if (wanted) {
+		adb_stop_daemon();
+		bool ok = configfs_is_ours() ? adb_gadget_start(0, true) : run_script(adb_script(), "start");
+		fprintf(stderr, "adb: wireless ADB failed; USB ADB %s\n", ok ? "restarted" : "did NOT come back");
+	} else {
+		adb_stop_locked();
+	}
+
+	gui_post(adb_tcp_failed_cb, NULL);
+}
+
+// One request at a time, on a thread of its own: a start is a daemon restart and
+// a probe. False when the listener is not up afterwards.
+static bool adb_tcp_apply(bool enabled) {
+	pthread_mutex_lock(&apply_lock);
+
+	// Two quick taps get two threads in either order. The one that no longer
+	// says what the switch says is dropped here, or the last to run would win
+	// over the state the user last asked for.
+	bool current = (enabled == tcp_wanted);
+	bool ok = enabled;
+	if (current) {
+		ok = enabled ? adb_tcp_start_locked(adb_tcp_port()) : adb_tcp_stop_locked();
+		if (!ok && enabled) {
+			adb_tcp_start_failed_locked();
+		}
+	}
+
+	pthread_mutex_unlock(&apply_lock);
+	return ok;
+}
+
+// Off the interface thread for the same reason the USB one is: restarting adbd
+// and waiting for it is a second or two of forks and sysfs writes.
+static void *adb_tcp_apply_thread(void *arg) {
+	adb_tcp_apply(arg != NULL);
+	return NULL;
+}
+
+static bool adb_apply(bool enabled) {
+	pthread_mutex_lock(&apply_lock);
+
+	// One USB controller, one gadget at a time: hand it over before adbd
+	// starts, take it back once adbd is gone (see usb.h).
+	if (enabled) {
+		usb_gadget_yield_to_adb();
+
+		// The wireless switch decides whether the daemon this starts is the one
+		// that serves TCP as well, or whether it has to be replaced for it.
+		int port = tcp_wanted ? adb_tcp_port() : 0;
+		bool started = configfs_is_ours() ? adb_gadget_start(port, true) // the firmware's script would refuse; see above
+										  : run_script(adb_script(), "start");
+		pthread_mutex_unlock(&apply_lock);
+		return started;
+	}
+
+	if (tcp_wanted) {
+		// USB off, wireless on: the daemon keeps serving. Only the controller
+		// changes hands -- its gadget comes off it and the reader may have it.
+		// If adbd went with the endpoints, it is brought back for TCP alone.
+		if (!adb_is_running() || !adb_port_listening(adb_tcp_port())) {
+			fprintf(stderr, "adb: adbd did not outlive the controller; restarting it for TCP\n");
+			adb_stop_daemon();
+			adb_spawn_daemon(adb_tcp_port(), false);
+			adb_wait_daemon();
+		}
+		// After any restart: adbd may have bound the gadget on its own.
+		adb_udc_unbind();
+		usb_gadget_reclaim_from_adb();
+		storage_recheck_card();
+
+		pthread_mutex_unlock(&apply_lock);
+		return adb_is_running();
+	}
+
+	bool ok = adb_stop_locked();
 	pthread_mutex_unlock(&apply_lock);
 	return ok;
 }
@@ -448,12 +839,6 @@ static void *adb_apply_thread(void *arg) {
 	return NULL;
 }
 
-// The switch, as last set: read by usb.c's watcher thread, which must not go
-// through the config (it is not made for two threads).
-static volatile bool wanted;
-
-bool adb_switched_on(void) { return wanted; }
-
 bool adb_set_enabled(bool enabled) {
 	wanted = enabled;
 	config_set_bool("system", "adb", enabled);
@@ -466,6 +851,34 @@ bool adb_set_enabled(bool enabled) {
 	}
 	pthread_detach(thread);
 	return true;
+}
+
+// An adbd to run and an interface to be reached over. A firmware with neither
+// of the two gets a row that says so rather than a switch that never comes up.
+bool adb_tcp_available(void) {
+	static const char *const daemons[] = {"/usr/bin/adbd", "/system/bin/adbd", "/sbin/adbd"};
+	bool daemon = false;
+	for (size_t i = 0; i < sizeof(daemons) / sizeof(daemons[0]) && !daemon; i++) {
+		daemon = access(daemons[i], X_OK) == 0;
+	}
+	return daemon && access("/sys/class/net/wlan0", F_OK) == 0;
+}
+
+void adb_tcp_set_enabled(bool enabled) {
+	if (enabled && !adb_tcp_available()) {
+		fprintf(stderr, "adb: no adbd or no wlan0 here; wireless ADB stays off\n");
+		return;
+	}
+
+	adb_tcp_port_remember();
+	adb_tcp_record(enabled);
+
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, adb_tcp_apply_thread, enabled ? (void *)1 : NULL) != 0) {
+		adb_tcp_apply(enabled); // no thread to be had: do it here rather than not at all
+		return;
+	}
+	pthread_detach(thread);
 }
 
 void adb_apply_saved_state(void) {
@@ -482,8 +895,37 @@ void adb_apply_saved_state(void) {
 	printf("adb: enabled in the settings, starting it\n");
 	usb_gadget_yield_to_adb(); // no-op this early (the gadget comes up later)
 	if (configfs_is_ours()) {
-		adb_gadget_start();
+		adb_gadget_start(tcp_wanted ? adb_tcp_port() : 0, true);
 	} else {
 		run_script(adb_script(), "start");
 	}
+}
+
+// After adb_apply_saved_state(): USB adbd first, because a daemon that has to
+// serve both is restarted here with the port in place rather than started twice.
+// Blocking, like the USB one -- a developer option left on costs the boot a
+// couple of seconds, which is what USB ADB has always cost.
+void adb_tcp_apply_saved_state(void) {
+	bool saved = config_get_bool("system", "adb_tcp", false);
+	tcp_wanted = saved;
+	if (!saved) {
+		return;
+	}
+
+	if (!adb_tcp_available()) {
+		fprintf(stderr, "adb: wireless ADB is saved on, but this firmware has no adbd/wlan0\n");
+		adb_tcp_record(false);
+		return;
+	}
+
+	// No Wi-Fi address is needed for this: the listener comes up on 0.0.0.0
+	// whatever wlan0 is doing, and the row says so when there is nothing to
+	// connect to yet.
+	adb_tcp_port_remember();
+	printf("adb: wireless ADB enabled in the settings, starting it\n");
+	pthread_mutex_lock(&apply_lock);
+	if (!adb_tcp_start_locked(adb_tcp_port())) {
+		adb_tcp_start_failed_locked();
+	}
+	pthread_mutex_unlock(&apply_lock);
 }

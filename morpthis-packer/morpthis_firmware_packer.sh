@@ -97,6 +97,22 @@ SYSTEM_INFO="usr/resource/morpthis/components/system-info.json"
 # ours stay.
 STOCK_UI_DIRS=(usr/resource/litegui usr/resource/layout usr/resource/str usr/resource/fonts)
 
+# The stock Wi-Fi transfer stack. The vendor player serves the card with thttpd:
+# a page and six CGI programs in usr/share/web, announced to HiBy's phone app by
+# a UDP beacon on port 4399, started and stopped by cgic_enable/cgic_disable and
+# put back by cgic_deamon every fifteen seconds. Morpthis serves the same card
+# over its own anonymous FTP server on port 21 (src/system/net/ftpserver.c), so
+# nothing here is read any more, and with the stock player gone there is nothing
+# left to start it either.
+#
+# usr/share/web goes as a directory, which takes the *.cgi transfer programs
+# with it -- list, upload, download, create, move and delete. The binaries and
+# the config are named one at a time because the directories they live in stay.
+# Every entry is optional: a rootfs that never carried the feature is simply a
+# rootfs with nothing to remove.
+STOCK_TRANSFER_FILES=(usr/bin/thttpd usr/bin/udp_server usr/bin/cgic_enable usr/bin/cgic_disable usr/bin/cgic_deamon etc/thttpd.conf)
+STOCK_TRANSFER_DIRS=(usr/share/web)
+
 # The working folders always go, whether the run succeeded or not.
 cleanup() { rm -rf "$WORK_DIR" "$SQUASH_DIR" "$MERGED_SQUASHFS" 2>/dev/null || true; }
 trap cleanup EXIT
@@ -817,6 +833,36 @@ fi
 		done
 		say "    stock kernel: no zram hook, no morpthis_led.ko"
 	fi
+	say ""
+
+	# ==========================================================================
+	# 6d. The stock Wi-Fi transfer stack
+	# ==========================================================================
+	#
+	# What STOCK_TRANSFER_FILES and STOCK_TRANSFER_DIRS list, removed the same
+	# way the stock interface's folders are: there means removed and verified
+	# gone, not there means there was nothing to do.
+	step "[$MODEL_NAME] removing the stock Wi-Fi transfer stack"
+
+	for rel in "${STOCK_TRANSFER_FILES[@]}"; do
+		if [ -e "$SQUASH_DIR/$rel" ]; then
+			rm -f "$SQUASH_DIR/$rel"
+			[ -e "$SQUASH_DIR/$rel" ] && die "could not remove $rel."
+			say "    $rel removed"
+		else
+			say "    $rel was not there"
+		fi
+	done
+
+	for rel in "${STOCK_TRANSFER_DIRS[@]}"; do
+		if [ -e "$SQUASH_DIR/$rel" ]; then
+			rm -rf "$SQUASH_DIR/$rel"
+			[ -e "$SQUASH_DIR/$rel" ] && die "could not remove $rel."
+			say "    $rel removed"
+		else
+			say "    $rel was not there"
+		fi
+	done
 	say ""
 
 	# ==========================================================================

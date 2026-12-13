@@ -65,7 +65,6 @@
 #include "src/system/device/touchcal.h"
 #include "src/system/device/usb.h"
 #include "src/system/core/utils.h"
-#include "src/system/net/webcgi.h"
 #include "src/system/net/wifi.h"
 
 
@@ -3025,14 +3024,10 @@ static void limit_realtime_share(void) {
 #endif
 
 int main(int argc, char **argv) {
-	// Before anything at all -- before the signal guards, before the allocator
-	// is tuned, before a display is opened. thttpd runs this same binary as the
-	// transfer page's directory listing (see src/system/webcgi.h), and in that
-	// role it is a small program that prints JSON and exits. None of the player
-	// belongs on that path.
-	if (webcgi_should_run(argc, argv)) {
-		return webcgi_main();
-	}
+	// Nothing arrives on the command line: the launcher starts the player and
+	// everything it needs it reads from files.
+	(void)argc;
+	(void)argv;
 
 	// On this device dying means rebooting (see above).
 	install_signal_guards();
@@ -3113,6 +3108,11 @@ int main(int argc, char **argv) {
 	audio_set_gapless(config_get_int("audio", "gapless", 1) != 0);
 	clock_init();
 	adb_apply_saved_state();
+	// The wireless listener, if the developer option was left on. After the USB
+	// one, which is the daemon it may have to restart with a port. No Wi-Fi
+	// address is needed to start listening: the row says what to connect to
+	// once there is one.
+	adb_tcp_apply_saved_state();
 	// The buttons on the headset cable: the kernel module starts disabled and
 	// only remembers what was last written to it, so the configured state has
 	// to be written back on every boot, on or off.

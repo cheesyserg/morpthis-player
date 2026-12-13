@@ -1734,8 +1734,9 @@ static void suspend_if_idle(uint32_t now, bool playing) {
 	// a pocket awake all night.
 	//
 	// adb_is_running() walks /proc, so it is asked only once the cable has
-	// already answered yes.
-	if (usb_vbus_present() && adb_is_running()) {
+	// already answered yes. A wireless-only daemon is not the cable's: it must
+	// not keep the device awake just because a charger is plugged in.
+	if (usb_vbus_present() && adb_switched_on()) {
 		mem_skip("ADB is on with the cable plugged in");
 		return;
 	}

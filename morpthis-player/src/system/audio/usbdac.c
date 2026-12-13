@@ -546,9 +546,16 @@ static void *audio_main(void *arg) {
 				// keeps the link alive.
 				set_error(tr("usbdac_rate_refused"), fmt.rate);
 			}
+
+			// A fresh stream, or the same one at a new rate: the effects chain's
+			// state and the crossfeed delay line are still holding the old one,
+			// which is heard as its tail arriving late -- or, across a rate
+			// change, as a click. The chain retunes itself to fmt.rate on its
+			// next block; this only throws away what belonged to the last one.
+			audio_dsp_reset();
+
 			open_rate = fmt.rate;
 			open_bits = bits;
-
 			// fmt.format is logged because it is the only field left that could
 			// carry the host's own bit depth. The driver always hands over
 			// 32-bit words -- that is why the page says 32 whatever the Mac is
@@ -579,6 +586,19 @@ static void *audio_main(void *arg) {
 
 		// Eight bytes to a frame, and audio_external_write() counts frames.
 		if (output_open) {
+			// The effects chain, on the host's own words at the host's own rate:
+			// the equalizer and MSEB, the parametric, soundfield, crossfeed, mono
+			// and balance -- the same modules local playback runs, so the pages
+			// mean the same thing in DAC mode as they do on a track.
+			//
+			// DSD is deliberately skipped. Its "samples" are one bit each, a noise
+			// shaped bitstream from the host's own modulator: running that through
+			// a PCM filter does not attenuate it, it replaces the stream with
+			// noise. The words are eight bytes a frame there too, and they must
+			// reach audio_external_write() exactly as they were read.
+			if (!dsd) {
+				audio_dsp_process_s32((int32_t *)buffer, (int)(got / 8), 2, fmt.rate);
+			}
 			audio_external_write(buffer, (int)(got / 8));
 		}
 	}

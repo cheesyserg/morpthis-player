@@ -1,6 +1,7 @@
 #include "devoptions.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "lvgl/lvgl.h"
 
@@ -18,10 +19,14 @@
 #include "src/system/core/config.h"
 #include "src/system/core/fputest.h"
 #include "src/system/device/bootlogo.h"
+#include "src/system/net/wifi.h"
 
 lv_obj_t *devoptions_screen;
 
 static lv_obj_t *adb_switch;
+static lv_obj_t *adb_tcp_switch;
+static lv_obj_t *adb_tcp_name_label;
+static lv_obj_t *adb_tcp_value_label;
 static lv_obj_t *log_switch;
 static lv_obj_t *db_log_switch;
 static lv_obj_t *log_name_label; // rises to make room for the path when logging
@@ -44,16 +49,31 @@ static lv_timer_t *adb_poll_timer;
 // never comes true cannot leave the switch lying.
 #define ADB_PENDING_MAX_MS 8000
 
+// Longer for the wireless row: its start can be a stop, a restart of the daemon
+// and a second attempt with the port on the command line, which together
+// outlast the plain USB one. Bounded all the same.
+#define ADB_TCP_PENDING_MAX_MS 14000
+
 static bool adb_pending;	// a tap is still being carried out
 static bool adb_wanted;		// what that tap asked for
 static uint32_t adb_asked_at;
+
+// The same three for the wireless row, which is a restart of the same daemon:
+// nothing listens for a second or two after the tap, and a switch that snapped
+// back in that window would read as the toggle refusing it.
+static bool adb_tcp_pending;
+static bool adb_tcp_wanted;
+static uint32_t adb_tcp_asked_at;
 
 static void update_adb_row(void) {
 	if (!adb_switch) {
 		return;
 	}
 
-	bool running = adb_is_running();
+	// adbd alive is no longer the same question as this switch being on: with
+	// the wireless listener up the daemon runs for that alone, with the USB
+	// switch off and the controller back with the card reader (see adb.h).
+	bool running = adb_switched_on() && adb_is_running();
 
 	// Between the tap and the daemon agreeing with it there are one or two
 	// seconds during which the truth is still the old state. Showing it pulls
@@ -74,6 +94,29 @@ static void update_adb_row(void) {
 	}
 }
 
+// The line under a row's name: shown with its text, or out of the layout
+// entirely. lv_label_set_text reallocates and invalidates whether or not the
+// text changed, and this runs on a 700 ms poll -- the address does not move
+// between two of those.
+static void show_line(lv_obj_t *name_label, lv_obj_t *value_label, bool show, const char *text) {
+	if (!name_label || !value_label) {
+		return;
+	}
+
+	if (!show) {
+		lv_obj_set_hidden(value_label, true);
+		lv_obj_align(name_label, LV_ALIGN_LEFT_MID, 0, 0);
+		return;
+	}
+
+	const char *shown = lv_label_get_text(value_label);
+	if (!shown || strcmp(shown, text) != 0) {
+		lv_label_set_text(value_label, text);
+	}
+	lv_obj_set_hidden(value_label, false);
+	lv_obj_align(name_label, LV_ALIGN_TOP_LEFT, 0, 0);
+}
+
 // The path only means something while the log is actually being written.
 // With logging on, the name moves up to the top of the row and the path
 // slides in underneath as its subtitle; off, the row looks like any other.
@@ -86,16 +129,83 @@ static void show_path(lv_obj_t *toggle, lv_obj_t *name_label, lv_obj_t *path_lab
 		}
 	}
 
-	if (path_label && name_label) {
-		if (on) {
-			lv_label_set_text(path_label, path);
-			lv_obj_set_hidden(path_label, false);
-			lv_obj_align(name_label, LV_ALIGN_TOP_LEFT, 0, 0);
+	show_line(name_label, path_label, on, path);
+}
+
+// What the wireless row has to say for itself, given where the daemon and the
+// radio are. Empty while there is nothing to connect to -- the listener may
+// still be coming up.
+static void adb_tcp_value(char *out, size_t size, bool available, bool listening) {
+	// A shell command reads the same in every language, which is why the one
+	// line a user has to type is built here rather than put through the
+	// translation table: nobody has to copy `adb connect` into ten files, and
+	// nobody can get it wrong.
+	char ip[64];
+
+	if (!available) {
+		snprintf(out, size, "%s", tr("devoptions_adb_wireless_unavailable"));
+		return;
+	}
+
+	if (!listening) {
+		out[0] = '\0';
+		return;
+	}
+
+	// The kernel's answer, not the supplicant's: a status poll that lands
+	// mid-scan comes back with no address while the listener is up and serving.
+	if (!wifi_interface_address(ip, sizeof(ip))) {
+		// Listening is one thing, being reachable another: with no address on
+		// wlan0 there is nothing for the other machine to connect to.
+		snprintf(out, size, "%s", tr("devoptions_adb_wireless_no_address"));
+		return;
+	}
+
+	snprintf(out, size, "adb connect %s:%d", ip, adb_tcp_port());
+}
+
+static void update_adb_tcp_row(void) {
+	if (!adb_tcp_switch) {
+		return;
+	}
+
+	bool available = adb_tcp_available();
+	bool listening = available && adb_tcp_listening();
+
+	bool on = listening;
+	if (adb_tcp_pending) {
+		// adb_tcp_get_enabled() gives up on a start that never came up, and it
+		// gives up before this window closes: the switch follows it back down
+		// rather than sitting under a listener that is not there.
+		if (on == adb_tcp_wanted || adb_tcp_get_enabled() != adb_tcp_wanted ||
+			lv_tick_elaps(adb_tcp_asked_at) > ADB_TCP_PENDING_MAX_MS) {
+			adb_tcp_pending = false;
 		} else {
-			lv_obj_set_hidden(path_label, true);
-			lv_obj_align(name_label, LV_ALIGN_LEFT_MID, 0, 0);
+			on = adb_tcp_wanted;
 		}
 	}
+
+	if (!available) {
+		on = false;
+	}
+
+	// No adbd or no wlan0: the row is there so the option is not a mystery, but
+	// there is nothing to switch on.
+	if (available) {
+		lv_obj_remove_state(adb_tcp_switch, LV_STATE_DISABLED);
+	} else {
+		lv_obj_add_state(adb_tcp_switch, LV_STATE_DISABLED);
+	}
+
+	if (on) {
+		lv_obj_add_state(adb_tcp_switch, LV_STATE_CHECKED);
+	} else {
+		lv_obj_remove_state(adb_tcp_switch, LV_STATE_CHECKED);
+	}
+
+	char value[96];
+	adb_tcp_value(value, sizeof(value), available, listening);
+	show_line(adb_tcp_name_label, adb_tcp_value_label, !available || (on && value[0] != '\0'), value);
 }
 
 static void update_log_row(void) {
@@ -139,6 +249,19 @@ static void adb_toggled_cb(lv_event_t *e) {
 	adb_set_enabled(adb_wanted);
 }
 
+static void adb_tcp_toggled_cb(lv_event_t *e) {
+	(void)e;
+	if (!adb_tcp_available()) {
+		// The row is disabled, but a switch that was already under a finger when
+		// the radio went away can still deliver this. The poll puts it back.
+		return;
+	}
+	adb_tcp_wanted = lv_obj_has_state(adb_tcp_switch, LV_STATE_CHECKED);
+	adb_tcp_pending = true;
+	adb_tcp_asked_at = lv_tick_get();
+	adb_tcp_set_enabled(adb_tcp_wanted);
+}
+
 static void log_toggled_cb(lv_event_t *e) {
 	(void)e;
 	logging_set_to_sd(lv_obj_has_state(log_switch, LV_STATE_CHECKED));
@@ -159,6 +282,7 @@ static void db_log_toggled_cb(lv_event_t *e) {
 static void adb_poll_cb(lv_timer_t *timer) {
 	(void)timer;
 	update_adb_row();
+	update_adb_tcp_row();
 }
 
 static void fpu_test_cb(lv_event_t *e) {
@@ -175,6 +299,7 @@ static void fpu_test_cb(lv_event_t *e) {
 static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
 	update_adb_row();
+	update_adb_tcp_row();
 	update_log_row();
 	update_bt_log_row(); // the card may have come or gone since
 	lv_timer_resume(adb_poll_timer);
@@ -189,6 +314,14 @@ void devoptions_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(devoptions_screen, cfg, "developer_options");
 
 	settingsrow_toggle(container, "devoptions_adb", &adb_switch, adb_toggled_cb);
+
+	// Under the USB one, because it is the same daemon reached another way: the
+	// line under the name is the command to type on the other machine, and it
+	// moves with the address for as long as the listener is up.
+	lv_obj_t *tcp_card = settingsrow_toggle(container, "devoptions_adb_wireless", &adb_tcp_switch, adb_tcp_toggled_cb);
+	adb_tcp_name_label = lv_obj_get_child(tcp_card, 0);
+	adb_tcp_value_label = add_path_label(tcp_card);
+	add_note(container, "devoptions_adb_wireless_note");
 
 	lv_obj_t *log_card = settingsrow_toggle(container, "devoptions_log_to_microsd", &log_switch, log_toggled_cb);
 	log_name_label = lv_obj_get_child(log_card, 0);
@@ -255,6 +388,7 @@ void devoptions_init(gui_config_t *cfg) {
 	}
 
 	update_adb_row();
+	update_adb_tcp_row();
 	update_log_row();
 	update_bt_log_row();
 

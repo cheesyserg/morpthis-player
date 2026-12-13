@@ -41,7 +41,7 @@ The player UI is built with LVGL 9.6 and adapted for the V1's small display. The
 
 ## Features
 
-The project includes a local music library and file browser, album artwork, playlists, lyrics, audiobooks and DSP controls. The player also contains network features such as Bluetooth audio, AirPlay, DLNA and Wi-Fi file transfer.
+The project includes a local music library and file browser, album artwork, playlists, lyrics, audiobooks and DSP controls. The player also contains network features such as Bluetooth audio, AirPlay, DLNA and Wi-Fi file transfer, which serves the microSD card to a file manager or FTP client on the same network — port 21, anonymous.
 
 Local audio decoder inputs include WAV, FLAC, MP3, Ogg Vorbis, Opus, M4A/M4B/MP4, AAC, ALAC, WavPack, APE, AIFF/AIFC, CAF and DSD (DSF/DFF) files. DSP features include a 10-band graphic equalizer, parametric EQ, MSEB, crossfeed, channel balance and ReplayGain.
 
@@ -164,7 +164,6 @@ Third-party components carried in the tree, or fetched by the build, keep their 
 | [libogg, libopus and opusfile](https://opus-codec.org) (Xiph.Org) | Opus playback |
 | [WavPack](https://www.wavpack.com) by David Bryant | WavPack playback |
 | [BlueALSA](https://github.com/arkq/bluez-alsa) by Arkadiusz Bokowy | Bluetooth audio in the HiBy overlay trees, inherited from upstream |
-| [Lucide](https://lucide.dev) | the Wi-Fi transfer page glyphs |
 | the [Rockbox](https://rockbox.org) toolchain scripts in `sonix-player/rockboxdev/` | the MIPS cross-compiler |
 
 The licence notice for each component sits with it in the source tree; [LICENSE](LICENSE) covers the project as a whole. The official TempoTec V1 firmware used as the base of a build is not part of this repository, and TempoTec, HiBy and the other vendors own their names and firmware.

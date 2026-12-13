@@ -13,6 +13,17 @@
 
 #include "src/system/core/config.h"
 
+// This whole module is written for a hard-float build: -march=mips32r2 with the
+// FPU doing the arithmetic in FP32, which is what the Makefile asks for. In a
+// soft-float build every one of the twenty-odd multiplies and adds a biquad does
+// per frame becomes a call into the compiler's floating-point emulation, and an
+// audio buffer cannot be filled that way. That is a build mistake and not a
+// runtime one, so it is caught here rather than discovered as a stuttering
+// track.
+#if defined(__mips__) && defined(__mips_soft_float)
+#error "the DSP assumes a hard-float build"
+#endif
+
 // The classic ISO octave centres every 10-band graphic EQ uses (and the ten
 // bands the stock player's geq carries).
 const int eq_band_freq[EQ_BANDS] = {31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
@@ -123,7 +134,11 @@ static volatile int cf_delay_us = CROSSFEED_DELAY_DEFAULT;
 typedef struct {
 	int32_t line[CF_DELAY_MAX_SAMPLES];
 	int pos;
-	int32_t lp; // one-pole low-pass state, Q8 above the sample
+	// The one-pole low-pass state, in the sample's own units -- not Q8, not
+	// anything scaled: it is compared with, and subtracted from, samples as they
+	// arrive. Integer, so unlike the biquads' float state it can never hold a
+	// denormal and needs no flush.
+	int32_t lp;
 } cf_channel_t;
 
 static cf_channel_t cf_left, cf_right;
@@ -133,6 +148,13 @@ static cf_channel_t cf_left, cf_right;
 static int cf_ready_rate;
 static int cf_ready_cutoff;
 static int cf_ready_delay_us;
+// The rate the delay line and the low-pass were last filled at. Kept apart from
+// cf_ready_rate above, which the three setters zero to force a recompute: a
+// level or cutoff change rebuilds the coefficients and must leave the line
+// alone (it is mid-stream), while a rate change must clear it -- the samples
+// already in it are a different length of time at the new rate, so the copy
+// that arrives in the opposite ear is the wrong moment from the right one.
+static int cf_state_rate;
 static int cf_delay_samples;
 static int cf_alpha_q15;   // low-pass coefficient
 static int cf_feed_q15;    // how much of the opposite channel
@@ -1264,6 +1286,11 @@ static const mseb_def_t MSEB_DEFS[] = {
 #define PEQ_SLOT0 (MSEB_FILTERS + EQ_BANDS)
 static biquad_t chain[CHAIN_SLOTS];
 static bool chain_active[CHAIN_SLOTS];
+// Whether any slot of the chain is live, as of the last rebuild: the OR of the
+// flags above. The idle-chain bypass reads it -- with no filter running and both
+// pre-gains at unity the chain is the identity, and the int<->float conversion
+// around it is not (see process_prepare()).
+static bool chain_any_active;
 // The graphic equaliser and the parametric's headroom: what their samples are
 // scaled by right now, and where their boosts say it should sit.
 static float pregain = 1.0f;
@@ -1277,6 +1304,32 @@ static float mseb_pregain_target = 1.0f;
 static float mseb_pregain_db;
 static unsigned built_version;
 static int built_rate;
+
+// ---------------------------------------------------------------------------
+// Clearing the chain's state
+// ---------------------------------------------------------------------------
+//
+// Every filter above is a recursion: what it holds is the last few samples it
+// saw, which is the right thing while one stream is playing and the wrong thing
+// the moment the stream changes underneath it. What is left in there belongs to
+// the previous track -- or to a rate that no longer applies -- and is heard as
+// the tail of that track over the quiet opening of the next one, or as a click.
+//
+// The pre-gains are put straight onto their targets rather than left to glide:
+// the glide exists to stop a slider move crackling, and there is no slider
+// movement here, only a discontinuity the glide would smear over 20 ms.
+//
+// Not to be confused with eq_reset(), which is the interface's "every band back
+// to 0 dB": that changes the settings, this changes the state, and one must
+// never do the other's job.
+void eq_reset_state(void) {
+	for (int i = 0; i < CHAIN_SLOTS; i++) {
+		memset(chain[i].z1, 0, sizeof(chain[i].z1));
+		memset(chain[i].z2, 0, sizeof(chain[i].z2));
+	}
+	pregain = pregain_target;
+	mseb_pregain = mseb_pregain_target;
+}
 
 // RBJ audio-EQ-cookbook, double math on purpose: powf/sinf/cosf are GLIBC_2.27
 // symbols and the device runs glibc 2.22, which caused a bootloop. This only
@@ -1604,12 +1657,143 @@ static float mseb_auto_preamp_db(int rate) {
 	return p;
 }
 
+// ---------------------------------------------------------------------------
+// The graphic equaliser's and the parametric's headroom
+//
+// MSEB's level comes from the stock module's own weighted search, above, and
+// stays there. The other two are one cascade -- ten octave-wide peaking bands
+// plus the parametric's filters -- and the figure they need is the peak of that
+// cascade, not the biggest band in it. Ten bands at +6 dB do not peak at +6:
+// where their skirts overlap the sum reaches +15 or more, and a headroom equal
+// to the single largest boost leaves every one of those peaks clipping. With
+// one band boosting the two figures are the same number, which is why the
+// simpler one looked right for so long.
+//
+// Measured on the same 128-point logarithmic grid the stock module probes, in
+// double, from the coefficients the filters are actually about to run -- the
+// float ones, widened for the response -- so what is compensated for is what is
+// heard rather than what the settings say. A rebuild only: never a sample.
+// ---------------------------------------------------------------------------
+
+// The trigonometry of that grid, per thread and per rate. A hundred and
+// twenty-eight pow/log10 calls and two hundred and fifty-six sines and cosines
+// are not work to repeat for every buffer, and dragging a slider rebuilds the
+// chain for every one of them. Per thread because the settings page asks at its
+// reference rate while playback asks at the track's own: two writers in one
+// entry could leave a value belonging to neither.
+typedef struct {
+	int rate;
+	bool ready;
+	bool valid[MSEB_PROBE_POINTS]; // false for the points above Nyquist
+	double cos1[MSEB_PROBE_POINTS];
+	double sin1[MSEB_PROBE_POINTS];
+	double cos2[MSEB_PROBE_POINTS];
+	double sin2[MSEB_PROBE_POINTS];
+} probe_grid_t;
+
+static __thread probe_grid_t probe_grid;
+
+static const probe_grid_t *probe_grid_get(int rate) {
+	if (probe_grid.ready && probe_grid.rate == rate) {
+		return &probe_grid;
+	}
+
+	probe_grid.rate = rate;
+	for (int i = 0; i < MSEB_PROBE_POINTS; i++) {
+		double freq = pow(10.0, log10(MSEB_PROBE_START_HZ) + MSEB_PROBE_DECADES * (double)i / MSEB_PROBE_POINTS);
+		double w = 2.0 * M_PI * freq / (double)rate;
+		// Past Nyquist there is nothing for a filter to act on, and the transfer
+		// function evaluated there is the mirrored image rather than an answer.
+		probe_grid.valid[i] = w < M_PI;
+		probe_grid.cos1[i] = cos(w);
+		probe_grid.sin1[i] = sin(w);
+		probe_grid.cos2[i] = cos(2.0 * w);
+		probe_grid.sin2[i] = sin(2.0 * w);
+	}
+	probe_grid.ready = true;
+	return &probe_grid;
+}
+
+// The peak of `count` biquads in series, in dB above unity and never below it: a
+// chain that only cuts needs no headroom. `filters` is a contiguous run of
+// designs, not the chain -- the caller collects the ones that are live.
+static double cascade_peak_db(const biquad_t *filters, int count, int rate) {
+	if (!filters || count <= 0 || rate <= 0) {
+		return 0.0;
+	}
+
+	const probe_grid_t *grid = probe_grid_get(rate);
+	double peak = 0.0;
+	for (int i = 0; i < MSEB_PROBE_POINTS; i++) {
+		if (!grid->valid[i]) {
+			continue;
+		}
+		// Filters in series multiply, so the cascade is one product and one
+		// logarithm per point -- not one logarithm per filter.
+		double power = 1.0;
+		for (int f = 0; f < count; f++) {
+			power *=
+				biquad_power_ratio_at(&filters[f], grid->cos1[i], grid->sin1[i], grid->cos2[i], grid->sin2[i]);
+		}
+		if (power > 0.0) {
+			double db = 10.0 * log10(power);
+			if (db > peak) {
+				peak = db;
+			}
+		}
+	}
+	return peak;
+}
+
+// The graphic equaliser and the parametric as the settings describe them, on the
+// caller's own biquads -- for the settings page, which asks with nothing playing
+// and must not read the chain the audio thread is using. The same reason
+// mseb_bank_build() above exists, and the same rules filters_rebuild() applies:
+// a disabled module contributes nothing, a band that is off contributes nothing,
+// and a band whose design is rejected (a frequency at or past Nyquist, a
+// low-pass with no frequency) is not there at all.
+static int bands_design(biquad_t *out, int rate) {
+	int count = 0;
+
+	if (eq_enabled) {
+		for (int i = 0; i < EQ_BANDS; i++) {
+			memset(&out[count], 0, sizeof(out[count]));
+			if (biquad_set_coeffs(&out[count], F_PEAK, eq_band_freq[i], (double)band_gain_db[i], EQ_BAND_Q, rate)) {
+				count++;
+			}
+		}
+	}
+
+	if (peq_enabled) {
+		for (int i = 0; i < PEQ_BANDS; i++) {
+			const peq_band_t *b = &peq_bands[i];
+			if (!b->on) {
+				continue;
+			}
+			memset(&out[count], 0, sizeof(out[count]));
+			if (biquad_set_coeffs(&out[count], peq_filter_type(b->type), b->freq, (double)b->gain_tenths / 10.0,
+								  (double)b->q_cent / 100.0, rate)) {
+				count++;
+			}
+		}
+	}
+
+	return count;
+}
+
 static void filters_rebuild(int rate) {
 	bool rate_changed = rate != built_rate;
-	double max_boost = 0;
 	int active = 0;
 
-	// MSEB's gains stay out of max_boost: its level is settled by its own
+	// The graphic equaliser's and the parametric's live filters, collected as
+	// the one cascade their shared headroom is measured from (see
+	// cascade_peak_db()). Copies, because the chain is fixed-slotted -- MSEB's
+	// filters sit between them and the slots of dead bands between those -- and
+	// the response only needs the coefficients.
+	biquad_t bands[EQ_BANDS + PEQ_BANDS];
+	int band_count = 0;
+
+	// MSEB's gains stay out of that cascade: its level is settled by its own
 	// pre-gain, further down, on the algorithm the stock module uses.
 	for (int i = 0; i < MSEB_FILTERS; i++) {
 		double gain = mseb_enabled ? (double)mseb_value[MSEB_DEFS[i].slider] * MSEB_DEFS[i].db_per_step : 0.0;
@@ -1623,9 +1807,7 @@ static void filters_rebuild(int rate) {
 		slot_update(MSEB_FILTERS + i, F_PEAK, eq_band_freq[i], gain, EQ_BAND_Q, rate, rate_changed);
 		if (chain_active[MSEB_FILTERS + i]) {
 			active++;
-			if (gain > max_boost) {
-				max_boost = gain;
-			}
+			bands[band_count++] = chain[MSEB_FILTERS + i];
 		}
 	}
 
@@ -1647,11 +1829,13 @@ static void filters_rebuild(int rate) {
 		slot_update(slot, type, freq, gain, (double)b->q_cent / 100.0, rate, rate_changed);
 		if (chain_active[slot]) {
 			active++;
-			if (gain > max_boost) {
-				max_boost = gain;
-			}
+			bands[band_count++] = chain[slot];
 		}
 	}
+
+	// The headroom these two need, from the peak of what they do together rather
+	// than from the largest single band among them.
+	double max_boost = cascade_peak_db(bands, band_count, rate);
 
 	// MSEB's own level, from its own bank. Its filters are the first thing the
 	// sample meets, and this is applied immediately in front of them.
@@ -1659,9 +1843,9 @@ static void filters_rebuild(int rate) {
 	mseb_pregain_target = (float)pow(10.0, (double)mseb_pregain_db / 20.0);
 
 	// The anti-clip headroom (the stock's geq_pre_gain), for the graphic
-	// equaliser and the parametric. Not applied as a step: eq_process ramps the
-	// running gain toward this over ~20 ms, which is what kills the zipper
-	// crackle while a slider is moving.
+	// equaliser and the parametric, taken off their cascade peak. Not applied as
+	// a step: eq_process ramps the running gain toward this over ~20 ms, which is
+	// what kills the zipper crackle while a slider is moving.
 	//
 	// The parametric's preamp and the automatic headroom are one budget. A
 	// preset from AutoEq or Equalizer APO carries its own clip guard in its
@@ -1677,10 +1861,22 @@ static void filters_rebuild(int rate) {
 		mseb_pregain = mseb_pregain_target;
 	}
 
+	// Whether anything is live at all, for the idle-chain bypass. Read from the
+	// flags just written, so it is what the next block's process_prepare() sees.
+	chain_any_active = false;
+	for (int i = 0; i < CHAIN_SLOTS; i++) {
+		if (chain_active[i]) {
+			chain_any_active = true;
+			break;
+		}
+	}
+
 	built_version = settings_version;
 	built_rate = rate;
-	fprintf(stderr, "eq: rebuilt (%d filters at %d Hz, mseb pregain %+.2f dB -> %.4f, geq/peq pregain -> %.3f)\n",
-			active, rate, (double)mseb_pregain_db, (double)mseb_pregain_target, (double)pregain_target);
+	fprintf(stderr,
+			"eq: rebuilt (%d filters at %d Hz, cascade peak %+.2f dB, mseb pregain %+.2f dB -> %.4f, geq/peq "
+			"pregain -> %.3f)\n",
+			active, rate, max_boost, (double)mseb_pregain_db, (double)mseb_pregain_target, (double)pregain_target);
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,35 +1968,24 @@ void peq_response_curve(int sample_rate, const int *freqs, int *out_tenths, int 
 // normalisation, which can go either way, and the headroom taken off the
 // graphic equaliser and the parametric, which only ever comes down.
 //
-// The MSEB half is asked at 44.1 kHz. It depends on the rate -- the response is
-// measured on the unit circle -- and the page has no track in front of it; the
-// caveat below about slower files covers the difference.
+// The second half is the same figure the rebuild computes -- the same designs
+// and the same cascade peak, on the same grid -- so the number on the page is
+// the gain the engine applies rather than an estimate of it.
+//
+// The whole of it is asked at 44.1 kHz. It depends on the rate -- the response
+// is measured on the unit circle -- and the page has no track in front of it;
+// the caveat below about slower files covers the difference.
 #define EQ_HEADROOM_REFERENCE_RATE 44100
 
 int eq_auto_headroom_tenths(void) {
-	double max_boost = 0;
 	double total = (double)mseb_auto_preamp_db(EQ_HEADROOM_REFERENCE_RATE);
 
-	if (eq_enabled) {
-		for (int i = 0; i < EQ_BANDS; i++) {
-			double gain = (double)band_gain_db[i];
-			if (gain > max_boost) {
-				max_boost = gain;
-			}
-		}
-	}
-	if (peq_enabled) {
-		for (int i = 0; i < PEQ_BANDS; i++) {
-			const peq_band_t *b = &peq_bands[i];
-			if (!b->on || !filter_uses_gain(peq_filter_type(b->type))) {
-				continue;
-			}
-			double gain = (double)b->gain_tenths / 10.0;
-			if (gain > max_boost) {
-				max_boost = gain;
-			}
-		}
-	}
+	// The graphic equaliser and the parametric as one cascade, designed here
+	// rather than read from the chain: that belongs to the audio thread, and
+	// this may well be called with nothing playing at all.
+	biquad_t bank[EQ_BANDS + PEQ_BANDS];
+	int count = bands_design(bank, EQ_HEADROOM_REFERENCE_RATE);
+	double max_boost = cascade_peak_db(bank, count, EQ_HEADROOM_REFERENCE_RATE);
 
 	// Only the automatic part: the preamp has its own slider, and the page
 	// shows this beside it.
@@ -1966,8 +2151,37 @@ static void chain_run_pass(int n, int channels, float step) {
 	slots_run_pass(pass_buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
 }
 
+// Denormals. Once a signal has decayed far enough -- a fade to digital silence
+// through a high-Q band, the tail of a long reverb, a track that ends on
+// nothing -- the biquad state lands below 1.2e-38 and every multiply touching it
+// becomes a trap and a fix-up in the FPU, tens of times slower than the
+// operation itself. On one core filling an audio buffer, that is a dropout
+// several seconds after the sound that caused it, with nothing in the log and
+// nothing obviously wrong on the screen.
+//
+// Flushed once per block rather than per sample: this is the filters' recursion,
+// not the signal, so a value this small contributes nothing either way, and
+// testing every sample would cost more than the arithmetic it saves.
+#define EQ_DENORMAL_FLOOR 1.0e-25f
+
+static void chain_flush_denormals(int channels) {
+	for (int b = 0; b < CHAIN_SLOTS; b++) {
+		if (!chain_active[b]) {
+			continue; // an idle slot is never run, so nothing can grow in it
+		}
+		for (int c = 0; c < channels; c++) {
+			if (fabsf(chain[b].z1[c]) < EQ_DENORMAL_FLOOR) {
+				chain[b].z1[c] = 0.0f;
+			}
+			if (fabsf(chain[b].z2[c]) < EQ_DENORMAL_FLOOR) {
+				chain[b].z2[c] = 0.0f;
+			}
+		}
+	}
+}
+
 static bool process_prepare(int frame_count, int channels, int sample_rate) {
-	if ((!eq_enabled && !mseb_enabled && !peq_enabled) || frame_count <= 0 || sample_rate <= 0) {
+	if (frame_count <= 0 || sample_rate <= 0) {
 		return false;
 	}
 	if (channels > EQ_MAX_CHANNELS) {
@@ -1975,6 +2189,20 @@ static bool process_prepare(int frame_count, int channels, int sample_rate) {
 	}
 	if (built_version != settings_version || built_rate != sample_rate) {
 		filters_rebuild(sample_rate);
+	}
+
+	// The idle-chain bypass: no live filter and both pre-gains at unity is the
+	// identity, and running it would still cost the samples a trip through
+	// float and back. On the 24- and 32-bit path that trip is not even lossless
+	// (see eq_process_s32 below), so a flat or disabled chain would quietly
+	// degrade a bit-perfect source while doing nothing to it. Skipping the whole
+	// thing is what makes the idle chain bit-exact, at every width.
+	//
+	// The running gains are compared, not their targets: after the last band is
+	// turned off, the gain still has to glide back up to 1.0f, and it only moves
+	// while the chain is running.
+	if (!chain_any_active && pregain == 1.0f && mseb_pregain == 1.0f) {
+		return false;
 	}
 	return true;
 }
@@ -2003,9 +2231,14 @@ void eq_process(short *frames, int frame_count, int channels, int sample_rate) {
 			} else if (x < -32768.0f) {
 				x = -32768.0f;
 			}
+			// Nearest, not towards zero: the float is a full-resolution number
+			// between two integers, and truncating it biases every sample that is
+			// not already whole towards silence -- a distortion that grows as the
+			// signal gets quieter, which is the opposite of where it is welcome.
 			in[i] = (short)(x >= 0 ? x + 0.5f : x - 0.5f);
 		}
 	}
+	chain_flush_denormals(channels);
 }
 
 void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate) {
@@ -2019,6 +2252,17 @@ void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_r
 	// are scaled down to the 16-bit range on the way in and back up on the way
 	// out, so the coefficients' numeric range (and the shared z-state, when a
 	// 16-bit track follows a 24-bit one) behaves identically in both paths.
+	//
+	// Precision, and where the limit actually is. A 24-bit source arrives
+	// left-justified, so its whole 24 bits land in this window (|x| < 32768 with
+	// 24 bits of mantissa below the point, which FP32 carries exactly) and the
+	// round trip is bit-exact. A true 32-bit source has eight more bits below
+	// the window: they are not carried through the chain -- twenty-four bits in,
+	// FP32 through, twenty-four bits out -- and are lost whenever the chain runs
+	// at all. That is the same 24 bits the DAC's PCM path takes, so nothing
+	// audible is lost, and it is a property of the kernel rather than of this
+	// function. With the chain idle none of it happens at all: process_prepare()
+	// above returns false first, and even those eight bits pass untouched.
 	const float down = 1.0f / 65536.0f;
 	for (int done = 0; done < frame_count; done += EQ_PASS_FRAMES) {
 		int n = frame_count - done < EQ_PASS_FRAMES ? frame_count - done : EQ_PASS_FRAMES;
@@ -2036,9 +2280,17 @@ void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_r
 			} else if (x < -32768.0f) {
 				x = -32768.0f;
 			}
-			in[i] = (int32_t)(x * 65536.0f);
+			// Rounded to the nearest, the 16-bit path's way. The cast used to
+			// truncate here, which biased every sample that was not already whole
+			// towards zero by up to a step of the 24-bit grid: a constant, and so
+			// relatively worse the quieter the music gets, and the difference
+			// between the chain being exact and merely close when it is running
+			// for no audible reason.
+			float scaled = x * 65536.0f;
+			in[i] = (int32_t)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
 		}
 	}
+	chain_flush_denormals(channels);
 }
 
 // ---------------------------------------------------------------------------
@@ -2226,6 +2478,14 @@ static void crossfeed_prepare(int sample_rate) {
 		return;
 	}
 
+	// The rate enters the delay in samples, the low-pass and the read pointer,
+	// so a new one invalidates the state: what the line holds was put there at
+	// the old rate and is not the signal the new one should be hearing.
+	if (cf_state_rate != sample_rate) {
+		cf_state_rate = sample_rate;
+		crossfeed_reset();
+	}
+
 	cf_ready_rate = sample_rate;
 	cf_ready_cutoff = cf_cutoff;
 	cf_ready_delay_us = cf_delay_us;
@@ -2317,7 +2577,12 @@ static inline int32_t cf_step(cf_channel_t *c, int32_t sample) {
 	if (c->pos >= CF_DELAY_MAX_SAMPLES) {
 		c->pos = 0;
 	}
-	c->lp += (int32_t)(((int64_t)(delayed - c->lp) * cf_alpha_q15) >> 15);
+	// Rounded to the nearest step rather than truncated: a one-pole running on
+	// a shift truncates towards minus infinity on every sample, which is a DC
+	// offset of half an LSB that the direct path then carries through the mix
+	// -- audible on silence with the level at the top of its range, and
+	// needlessly one-sided. The 16384 is half of the 1<<15 the shift divides by.
+	c->lp += (int32_t)(((int64_t)(delayed - c->lp) * cf_alpha_q15 + 16384) >> 15);
 	return c->lp;
 }
 

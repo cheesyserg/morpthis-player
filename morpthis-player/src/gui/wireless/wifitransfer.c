@@ -27,12 +27,12 @@
 lv_obj_t *wifitransfer_screen;
 
 // Half a second: the page has a state that lasts only as long as the server
-// takes to come up, and a "turning on" message that lingers after thttpd is
-// already listening reads as a slow player.
+// takes to come up, and a "turning on" message that lingers after the port is
+// already open reads as a slow player.
 #define WT_POLL_MS 500
 
-// The stock player puts its server back every fifteen seconds if it has died
-// (it runs cgic_deamon on that cadence). Same interval, counted in ticks.
+// The server is watched every fifteen seconds, the same cadence the stock
+// player used to put its own back. Counted in ticks.
 #define WT_WATCHDOG_TICKS 30
 
 // How long the link has to be gone before this page believes it.
@@ -62,8 +62,9 @@ static bool leaving;
 
 // Keys taken verbatim from the stock firmware's own strings for this page
 // (/usr/resource/str/italy/wifi_song.ini), which are a better source than a
-// fresh translation.
-#define WT_HELP "wifitransfer_address_note"
+// fresh translation. The help line is this build's own: it names the protocol,
+// the port and the login, which the stock page never had to say.
+#define WT_HELP "wifitransfer_ftp_note"
 #define WT_WARN1 "wifitransfer_same_network_note"
 #define WT_WARN2 "wifitransfer_keep_open_note"
 #define WT_STOP_PLAY "wifitransfer_stops_playback"
@@ -178,9 +179,9 @@ static void refresh(void) {
 		return;
 	}
 
-	// On, but the server takes a moment: the first time it is switched on it
-	// also copies the web page into the writable partition. Until thttpd is
-	// actually listening there is no point printing an address for it.
+	// On, but the server takes a moment: the port has to be bound and the
+	// listener put together. Until it is actually serving there is no point
+	// printing an address for it.
 	if (!wifitransfer_running()) {
 		set_text(status_label, tr("turning_on"));
 		hide(url_label);
@@ -191,8 +192,8 @@ static void refresh(void) {
 	}
 
 	// The name first, the address under it. Both work; the name is the one worth
-	// typing, and the address is the one that works from an Android browser,
-	// which cannot resolve a .local name at all.
+	// typing, and the address is the one that works from an Android file
+	// manager, whose FTP client cannot resolve a .local name at all.
 	char name[80];
 	char address[80];
 	wifitransfer_url(name, sizeof(name));
@@ -228,7 +229,7 @@ static void refresh(void) {
 // the now-playing state. Pausing is the audible half of that and keeps the
 // track loaded, so playback resumes with one tap.
 //
-// It happens at all because the browser can delete or overwrite the file being
+// It happens at all because a client can delete or overwrite the file being
 // played: the card is about to be written by a root process outside this one.
 static void stop_playback_and_warn(void) {
 	if (audio_get_status() != AUDIO_STATUS_PLAYING) {
@@ -238,7 +239,7 @@ static void stop_playback_and_warn(void) {
 	gui_notify_popup(WT_STOP_PLAY);
 }
 
-// The browser may have changed the card while the server was up: deleted a
+// The client may have changed the card while the server was up: deleted a
 // database, added music, taken some away. What changed is looked at the same
 // way as a card back from a computer.
 static void transfer_finished(void) {
@@ -247,14 +248,6 @@ static void transfer_finished(void) {
 }
 
 static void set_transfer(bool on) {
-	if (on) {
-		// The page is written out when the server starts, so the colour has to
-		// be handed over first. Read fresh each time: the accent can have been
-		// changed in Aspetto since the last time this page was opened.
-		lv_color_t accent = theme()->accent;
-		wifitransfer_set_accent(((uint32_t)accent.red << 16) | ((uint32_t)accent.green << 8) | accent.blue);
-	}
-
 	wifitransfer_set_enabled(on);
 	watchdog_ticks = 0;
 	if (!on) {
@@ -469,7 +462,7 @@ void wifitransfer_page_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_top(status_label, 14, 0);
 
 	// The address, which is the whole point of the page: big, centred, and in
-	// the accent colour, the way the stock page prints it in blue.
+	// the accent colour, the way the stock player prints it in blue.
 	url_label = lv_label_create(container);
 	lv_obj_set_width(url_label, lv_pct(100));
 	lv_label_set_long_mode(url_label, LV_LABEL_LONG_WRAP);

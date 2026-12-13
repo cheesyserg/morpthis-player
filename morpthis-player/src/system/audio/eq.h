@@ -10,6 +10,13 @@
 //
 // The UI thread sets gains; the audio thread calls eq_process() on every
 // buffer and quietly rebuilds its filter state when something changed.
+//
+// The arithmetic, in one line: coefficients are designed in double, which
+// happens on a settings change or a rate change and never per sample, and they
+// run in float, which is every sample. The device is hard-float FP32 and a
+// double multiply there is a libcall, so nothing in the per-sample path is
+// double -- and nothing added to it may be. eq.c carries a compile-time
+// tripwire against a soft-float build for the same reason.
 
 #define EQ_BANDS 10
 #define EQ_GAIN_MIN_DB (-12)
@@ -25,8 +32,23 @@ bool eq_get_enabled(void);
 void eq_set_band(int band, int gain_db); // clamped, saved to config
 int eq_get_band(int band);
 
-// Every band back to 0 dB.
+// Every band back to 0 dB -- a settings change, saved to the config. This is
+// the Equaliser page's reset button. It is not the engine's state: see
+// eq_reset_state() below, which this deliberately leaves alone.
 void eq_reset(void);
+
+// Forgets the samples and nothing else: every biquad's delay line back to zero,
+// and both pre-gains put straight onto their targets. The settings are not
+// touched.
+//
+// Call it whenever the stream changes underneath the filters -- the start of a
+// new track, a seek, the USB DAC output opening or moving to another rate --
+// because what is held in there belongs to the previous stream and is heard as
+// its tail over the quiet opening of the next one, or as a click at the seam.
+//
+// The state is the audio thread's, so call it from the thread that owns
+// playback, or while nothing is playing.
+void eq_reset_state(void);
 
 // The ready-made curves. Gains are whole dB, one per band, in the order of
 // eq_band_freq.
@@ -160,8 +182,10 @@ void peq_response_curve(int sample_rate, const int *freqs, int *out_tenths, int 
 // added together, because that is what the ear gets:
 //
 //   - the headroom taken off the graphic equaliser and the parametric, an
-//     attenuation equal to their most boosted band, less whatever a negative
-//     parametric preamp already takes off, so never above zero;
+//     attenuation equal to the peak of the two together (not of the single
+//     most boosted band: bands overlap, and their skirts add up to a peak well
+//     above any one of them), less whatever a negative parametric preamp
+//     already takes off, so never above zero;
 //   - MSEB's own normalisation, which is not a clip guard and can go either
 //     way (see the note over mseb_auto_preamp_db in eq.c).
 //
@@ -368,7 +392,9 @@ int crossfeed_get_delay(void);
 
 // Clears the delay line and the filter. Call on every new track and every seek:
 // what is in there belongs to the previous position, and without this the tail
-// of the previous track is audible through the opposite channel.
+// of the previous track is audible through the opposite channel. Done again by
+// itself whenever the sample rate changes, since the delay in samples means
+// something different at the new one.
 void crossfeed_reset(void);
 
 // In place on interleaved PCM, audio thread only. A no-op when off or on
@@ -378,14 +404,30 @@ void crossfeed_reset(void);
 void crossfeed_process(short *frames, int frame_count, int channels, int sample_rate);
 void crossfeed_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
 
-// Applies MSEB + the graphic EQ in place to interleaved signed 16-bit PCM,
-// with automatic pre-gain so boosted bands cannot clip. A no-op when both are
-// disabled/flat. Audio thread only.
+// Applies MSEB + the graphic EQ + the parametric in place to interleaved signed
+// 16-bit PCM, with automatic pre-gain so boosted bands cannot clip: the pre-gain
+// is measured from the peak of the whole cascade, not from the largest single
+// band, because several bands boosting overlap into a peak well above any one of
+// them. Audio thread only.
+//
+// A no-op when every module is off or flat: the chain is the identity then, and
+// it is bypassed rather than run, so the samples come out bit for bit as they
+// went in. eq_process_s32() is bypassed on the same terms.
 void eq_process(short *frames, int frame_count, int channels, int sample_rate);
 
 // The same chain for the hi-res path: interleaved signed 32-bit samples
 // (24-bit sources left-justified), sharing every filter's state with the
 // 16-bit entry -- the two are never used at once.
+//
+// Precision. Between the two conversions the kernel is FP32, which carries 24
+// bits: the same 24 bits the hardware DAC's PCM path takes. A 24-bit source,
+// left-justified, has all of its bits inside that window and comes through
+// exact. A true 32-bit source has eight bits below it, and those eight are
+// dropped whenever the chain runs at all -- which is a property of the kernel
+// and not of the DAC. When it does not run -- every module off, or flat, the
+// bypass above -- nothing is converted and nothing is lost at either width.
+//
+// Both directions round to the nearest integer rather than truncating.
 void eq_process_s32(int32_t *frames, int frame_count, int channels, int sample_rate);
 
 #endif // EQ_H

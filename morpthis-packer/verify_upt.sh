@@ -125,6 +125,13 @@ if $EXPECT_MORPTHIS; then
 		echo "Error: stock usr/bin/hiby_player remains in the rootfs." >&2
 		exit 1
 	fi
+	# The stock player's Wi-Fi transfer stack is gone with it: the card is served
+	# by the player's own anonymous FTP server, and nothing is left that could
+	# start thttpd behind it.
+	if grep -qE 'squashfs-root/usr/bin/thttpd$' "$LISTING"; then
+		echo "Error: stock usr/bin/thttpd remains in the rootfs." >&2
+		exit 1
+	fi
 	INFO="$WORK/system-info.json"
 	unsquashfs -cat "$WORK/rootfs.squashfs" usr/resource/morpthis/components/system-info.json > "$INFO"
 	grep -qE '"device-name"[[:space:]]*:[[:space:]]*"TempoTec V1"' "$INFO" || {

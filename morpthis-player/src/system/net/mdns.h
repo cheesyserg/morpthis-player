@@ -5,11 +5,11 @@
 #include <stdint.h>
 
 // A minimal multicast-DNS responder, so the Wi-Fi transfer page can be reached
-// by name -- http://morpthis-transfer.local -- instead of by address.
+// by name -- ftp://morpthis-transfer.local -- instead of by address.
 //
 // It answers exactly one question: "what is the A record for <name>.local?".
-// That is what a browser asks when someone types the name, and it is all this
-// needs to do.
+// That is what a file manager or FTP client asks when someone types the name,
+// and it is all this needs to do.
 //
 // Why it is here at all: the firmware has no mDNS responder. There is one
 // statically linked inside /usr/bin/shairport (tinysvcmdns, for the _raop._tcp

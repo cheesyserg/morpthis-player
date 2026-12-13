@@ -662,10 +662,10 @@ static void panel_prepare(void) {
 // stay in front, so the control centre would show transport buttons for a
 // transport that is not running. It refuses to open instead.
 bool quickpanel_blocked(void) {
-	// The transfer answers with the switch rather than with the server: killing
-	// thttpd takes a moment and the answer about the process is cached on top of
-	// that, so asking the process left the control centre refusing to open for
-	// seconds after the page said the transfer was off.
+	// The transfer answers with the switch rather than with the server: stopping
+	// the FTP server takes a moment, so asking it directly left the control
+	// centre refusing to open for seconds after the page said the transfer was
+	// off.
 	return usbdac_is_active() || wifitransfer_get_enabled() || btreceiver_is_active();
 }
 

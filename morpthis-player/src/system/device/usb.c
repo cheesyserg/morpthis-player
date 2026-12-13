@@ -229,8 +229,12 @@ static void adb_gadget_unbind(void) {
 // window keeps ADB's gadget off the controller for good (adb_keep_controller()
 // describes the same race at boot). Mass storage is therefore a choice that
 // turns ADB off, not something the two share.
+//
+// The switch and not adbd: a daemon serving ADB over TCP (adb.h) is running
+// with no interest in the USB controller at all, and the card reader is what
+// should have it.
 static bool adb_owns_controller(void) {
-	return adb_switched_on() || adb_is_running();
+	return adb_switched_on();
 }
 
 // Set while DAC mode owns the USB controller: nothing in this file may touch
