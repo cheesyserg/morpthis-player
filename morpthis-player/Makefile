@@ -169,8 +169,12 @@ OPUSFILE_LIB = $(AUDIO_PREFIX)/lib/libopusfile.a
 
 WAVPACK_VER = 5.6.0
 WAVPACK_TARBALL = wavpack-$(WAVPACK_VER).tar.bz2
-WAVPACK_URL = https://www.wavpack.com/$(WAVPACK_TARBALL)
-WAVPACK_URL_MIRROR = https://github.com/dbry/WavPack/releases/download/$(WAVPACK_VER)/$(WAVPACK_TARBALL)
+# The upstream release assets have gone from wavpack.com and the GitHub
+# release; Debian's orig tarball is the same 5.6.0 source, unpacked into
+# wavpack-5.6.0/ with its configure script. The official URL stays as the
+# fallback for the day the site is back.
+WAVPACK_URL = https://deb.debian.org/debian/pool/main/w/wavpack/wavpack_$(WAVPACK_VER).orig.tar.bz2
+WAVPACK_URL_MIRROR = https://www.wavpack.com/$(WAVPACK_TARBALL)
 WAVPACK_SRC = $(CURDIR)/wavpack-$(WAVPACK_VER)
 WAVPACK_LIB = $(AUDIO_PREFIX)/lib/libwavpack.a
 
