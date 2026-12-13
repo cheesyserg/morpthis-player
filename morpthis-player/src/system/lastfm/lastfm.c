@@ -56,6 +56,7 @@ typedef struct {
 	char artist[FIELD_MAX];
 	char title[FIELD_MAX];
 	char album[FIELD_MAX];
+	unsigned id; // what tells this play from the one appended behind it in `pending`
 } play_t;
 
 // ---------------------------------------------------------------------------
@@ -89,6 +90,9 @@ static lastfm_login_result_t login_result;
 // for a card that can be written, and a play waits for a clock that is set.
 static play_t pending[PENDING_MAX];
 static int pending_count;
+// Ids handed out so far, never reused: a flush takes out of `pending` only the
+// plays it copied out, by id.
+static unsigned pending_serial;
 static int file_count; // plays in the queue file; 0 while there is no card
 
 static bool now_playing_waiting;
@@ -831,23 +835,29 @@ static void flush_pending(const char *name) {
 		fprintf(stderr, "lastfm: the queue is full; %d plays not kept\n", ready_count - kept);
 	}
 	bool written = kept == 0 || queue_append(ready, kept, name);
-	free(ready);
 	if (!written) {
+		free(ready);
 		return; // still in `pending`, for the next pass
 	}
 
-	// Out of `pending` go the plays just handled; the GUI thread may have added
-	// more behind them in the meantime.
+	// Out of `pending` go the plays just handled, and only those: the GUI thread
+	// may have added more behind them in the meantime, and each of those has an
+	// id of its own that is not in `ready`.
 	pthread_mutex_lock(&lock);
 	file_count += kept;
 	int keep = 0;
 	for (int i = 0; i < pending_count; i++) {
-		if (!pending[i].when) {
+		bool handled = false;
+		for (int r = 0; r < ready_count && !handled; r++) {
+			handled = pending[i].id == ready[r].id;
+		}
+		if (!handled) {
 			pending[keep++] = pending[i];
 		}
 	}
 	pending_count = keep;
 	pthread_mutex_unlock(&lock);
+	free(ready);
 }
 
 static void send_now_playing(const play_t *track, const char *sk) {
@@ -1290,6 +1300,7 @@ static void qualify(void) {
 	p.boot_start = play.boot_start;
 	pthread_mutex_lock(&lock);
 	if (pending_count < PENDING_MAX) {
+		p.id = ++pending_serial;
 		pending[pending_count++] = p;
 		pthread_cond_signal(&wake);
 	}

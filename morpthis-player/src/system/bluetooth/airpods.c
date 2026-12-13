@@ -41,13 +41,13 @@ struct sockaddr_l2 {
 // "AA:BB:CC:DD:EE:FF" into the six bytes the kernel wants, least significant
 // first -- the reverse of how it is written.
 static bool parse_mac(const char *text, uint8_t out[6]) {
-	int values[6];
+	unsigned int values[6]; // %x takes a pointer to unsigned; int here was undefined
 	if (!text ||
 		sscanf(text, "%x:%x:%x:%x:%x:%x", &values[0], &values[1], &values[2], &values[3], &values[4], &values[5]) != 6) {
 		return false;
 	}
 	for (int i = 0; i < 6; i++) {
-		if (values[i] < 0 || values[i] > 255) {
+		if (values[i] > 255) {
 			return false;
 		}
 		out[5 - i] = (uint8_t)values[i];

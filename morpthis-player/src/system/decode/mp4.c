@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1511,6 +1512,13 @@ int mp4_read_audio_frame(mp4_file_t *m, uint32_t index, unsigned char *buf, uint
 		return 0;
 	}
 	if (size > buf_size) {
+		// The length comes from the sample-size table and is not to be trusted.
+		// Past INT_MAX the requirement has no int to live in -- -size turns
+		// positive, the caller grows to a bogus size and hands a huge au_len to
+		// the decoder. Report a container error instead, which stops playback.
+		if (size > (uint32_t)INT_MAX) {
+			return 0;
+		}
 		return -(int)size;
 	}
 	if (!read_at(m, offset, buf, size)) {

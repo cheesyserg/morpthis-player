@@ -231,14 +231,23 @@ static long read_long_from_file(const char *path) {
 	return value;
 }
 
-static void write_long_to_file(const char *path, long value) {
+// Whether the node took the value, because a caller that tracks what the
+// hardware was last told must not record what it meant to tell it. A short
+// write surfaces either from fprintf() or from fclose(), which flushes.
+static bool write_long_to_file(const char *path, long value) {
 	FILE *f = fopen(path, "w");
 	if (!f) {
 		perror("power: open sysfs for write");
-		return;
+		return false;
 	}
-	fprintf(f, "%ld", value); // no trailing newline, matching Rockbox's sysfs writer
-	fclose(f);
+	bool ok = fprintf(f, "%ld", value) >= 0; // no trailing newline, matching Rockbox's sysfs writer
+	if (fclose(f) != 0) {
+		ok = false;
+	}
+	if (!ok) {
+		fprintf(stderr, "power: %s refused %ld\n", path, value);
+	}
+	return ok;
 }
 
 static long brightness_max(void) { return g_max_brightness > 0 ? g_max_brightness : BRIGHTNESS_MAX_DEFAULT; }
@@ -260,6 +269,7 @@ static void backlight_write(long value) {
 }
 
 static uint32_t monotonic_ms(void);
+static bool panel_is_blanked_now(void);
 
 // The level the backlight is held at across a wake: a true zero by default
 // (see WAKE_HOLD_LEVEL_DEFAULT), which is darker than anything the user can
@@ -376,8 +386,16 @@ static void screen_power(bool on) {
 		g_panel_blanked = false;
 		return;
 	}
-	g_panel_blanked = !on;
-	write_long_to_file(g_cfg.blank_path, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN);
+	// The flag follows the write and not the intent. A blank that did not land
+	// leaves the glass where it was, and a flag claiming otherwise has the
+	// display flipping a page onto a powered-down panel, or skipping the pan a
+	// blanked one owes -- so the node is asked when it will not take the value.
+	if (write_long_to_file(g_cfg.blank_path, on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN)) {
+		g_panel_blanked = !on;
+		return;
+	}
+	g_panel_blanked = panel_is_blanked_now();
+	fprintf(stderr, "power: could not %s the panel; it is %s\n", on ? "unblank" : "blank", g_panel_blanked ? "blanked" : "on");
 }
 
 // What screen_power() last wrote. Asked by the display, which must not attempt
@@ -537,15 +555,17 @@ int power_get_charge_limit(void) { return g_charge_limit; }
 
 bool power_charging_held(void) { return g_charging_suspended || axpcharge_holding(); }
 
-static void charger_run(bool run);
+static bool charger_run(bool run);
 
 void power_charging_release(void) {
 	find_charge_node();
 	if (!g_charge_node) {
 		return;
 	}
-	charger_run(true);
-	g_charging_suspended = false;
+	// Only a write that landed means charging is running again.
+	if (charger_run(true)) {
+		g_charging_suspended = false;
+	}
 }
 
 void power_set_charge_limit(int percent) {
@@ -558,10 +578,13 @@ void power_set_charge_limit(int percent) {
 	g_charge_limit = percent;
 }
 
-static void charger_run(bool run) {
-	if (g_charge_node) {
-		write_long_to_file(g_charge_node, run ? 1 : 0);
+// True when the charger was actually told. The caller's idea of whether charging
+// is held off is only worth recording if the node took the value.
+static bool charger_run(bool run) {
+	if (!g_charge_node) {
+		return false;
 	}
+	return write_long_to_file(g_charge_node, run ? 1 : 0);
 }
 
 // Called from the tick, and from anything that changes one of the inputs.
@@ -600,14 +623,19 @@ static void apply_charge_limit(void) {
 
 	// Written once at startup whatever the answer, so the player's idea of the
 	// charger and the charger agree from the first tick rather than from the
-	// first change.
+	// first change. Until one write lands, every call is the first one.
 	static bool ever_written;
 	if (ever_written && !allow == g_charging_suspended) {
 		return; // already where it should be
 	}
-	ever_written = true;
 
-	charger_run(allow);
+	// The flag follows the write: a node that refused it leaves the charger
+	// where the flag already says it is, and the disagreement brings the next
+	// tick back here rather than leaving the two apart for good.
+	if (!charger_run(allow)) {
+		return;
+	}
+	ever_written = true;
 	g_charging_suspended = !allow;
 	printf("power: charging %s\n", allow ? "on" : "held off at the limit");
 }

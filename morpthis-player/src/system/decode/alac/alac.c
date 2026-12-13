@@ -501,6 +501,14 @@ static void predictor_decompress_fir_adapt(int32_t *error_buffer,
 {
     int i;
 
+    /* --- MODIFICA LOCALE (morpthis_player) --------------------------------
+     * output_size e' outputsamples, che arriva dal container: un frame puo'
+     * dichiararne meno di predictor_coef_num (fino a 30) e il warm-up
+     * scriverebbe oltre buffer_out. Nessun campione, nessuna scrittura.
+     */
+    if (output_size <= 0) return;
+    /* --- fine modifica locale -------------------------------------------- */
+
     /* first sample always copies */
     *buffer_out = *error_buffer;
 
@@ -532,7 +540,7 @@ static void predictor_decompress_fir_adapt(int32_t *error_buffer,
     if (predictor_coef_num > 0)
     {
         int i;
-        for (i = 0; i < predictor_coef_num; i++)
+        for (i = 0; i < predictor_coef_num && i + 1 < output_size; i++)
         {
             int32_t val;
 
@@ -829,6 +837,19 @@ void decode_frame(alac_file *alac,
 
         readsamplesize = alac->setinfo_sample_size - (uncompressed_bytes * 8);
 
+        /* --- MODIFICA LOCALE (morpthis_player) ----------------------------
+         * uncompressed_bytes arriva dal file e puo' superare il sample size:
+         * un frame a 16 bit che ne dichiara 3 da' readsamplesize -8. Sotto zero
+         * readbits_16 scorre l'input_buffer a ritroso e gli shift di
+         * SIGN_EXTENDED32 diventano negativi, quindi il frame si scarta.
+         */
+        if (readsamplesize <= 0 || readsamplesize > alac->setinfo_sample_size)
+        {
+            *outputsize = 0;
+            return;
+        }
+        /* --- fine modifica locale ---------------------------------------- */
+
         if (!isnotcompressed)
         { /* so it is compressed */
             int16_t predictor_coef_table[32];
@@ -1017,6 +1038,18 @@ void decode_frame(alac_file *alac,
         }
 
         readsamplesize = alac->setinfo_sample_size - (uncompressed_bytes * 8) + 1;
+
+        /* --- MODIFICA LOCALE (morpthis_player) ----------------------------
+         * Stessa guardia del ramo mono: uncompressed_bytes puo' superare il
+         * sample size e readsamplesize diventare negativo, mandando readbits
+         * e SIGN_EXTENDED32 fuori scala. Il frame si scarta.
+         */
+        if (readsamplesize <= 0 || readsamplesize > alac->setinfo_sample_size + 1)
+        {
+            *outputsize = 0;
+            return;
+        }
+        /* --- fine modifica locale ---------------------------------------- */
 
         if (!isnotcompressed)
         { /* compressed */

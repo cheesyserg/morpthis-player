@@ -528,7 +528,7 @@ typedef struct {
 
 	FILE *file;			// the index file, while one is being sent
 	long file_left;		// how much of it is left
-	uint32_t opened_ms; // when this client arrived (or last asked), so a stalled one can go
+	uint32_t opened_ms; // when this client last made progress, so a stalled one can go
 
 	// A Bluetooth link: one connection carries every request, so a finished
 	// reply readies it for the next one instead of closing it.
@@ -1243,20 +1243,43 @@ static void route_cover(client_t *c, const char *query) {
 		return;
 	}
 
-	struct stat st;
-	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) {
+	char root[sizeof(card_root)];
+	pthread_mutex_lock(&lock);
+	snprintf(root, sizeof(root), "%s", card_root);
+	pthread_mutex_unlock(&lock);
+
+	// Only inside the card: the path is resolved first, so neither ".." nor a
+	// link leads out of it, and what is opened is what was checked.
+	char real_root[PATH_MAX];
+	char real[PATH_MAX];
+	if (!root[0] || !realpath(root, real_root)) {
+		reply_status(c, "404 Not Found", "no card");
+		return;
+	}
+	if (!realpath(path, real)) {
 		reply_status(c, "404 Not Found", "no cover");
 		return;
 	}
-	FILE *f = fopen(path, "rb");
+	size_t root_len = strlen(real_root);
+	if (strncmp(real, real_root, root_len) != 0 || (real[root_len] != '\0' && real[root_len] != '/')) {
+		reply_status(c, "403 Forbidden", "outside the card");
+		return;
+	}
+
+	struct stat st;
+	if (stat(real, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) {
+		reply_status(c, "404 Not Found", "no cover");
+		return;
+	}
+	FILE *f = fopen(real, "rb");
 	if (!f) {
 		reply_status(c, "404 Not Found", "no cover");
 		return;
 	}
 
 	const char *type = "image/jpeg";
-	size_t len = strlen(path);
-	if (len > 4 && strcasecmp(path + len - 4, ".png") == 0) {
+	size_t len = strlen(real);
+	if (len > 4 && strcasecmp(real + len - 4, ".png") == 0) {
 		type = "image/png";
 	}
 
@@ -1915,11 +1938,41 @@ static void route_art(client_t *c, const char *query) {
 		}
 	}
 
+	char root[sizeof(card_root)];
+	pthread_mutex_lock(&lock);
+	snprintf(root, sizeof(root), "%s", card_root);
+	pthread_mutex_unlock(&lock);
+
+	// Only inside the card: the path is resolved first, so neither ".." nor a
+	// link leads out of it. The resolved path is what the cache is keyed on,
+	// so a key never names one file and load another.
+	char real_root[PATH_MAX];
+	char real[PATH_MAX];
+	if (!root[0] || !realpath(root, real_root)) {
+		reply_status(c, "404 Not Found", "no card");
+		return;
+	}
+	if (!realpath(path, real)) {
+		reply_status(c, "404 Not Found", "no artwork");
+		return;
+	}
+	size_t root_len = strlen(real_root);
+	if (strncmp(real, real_root, root_len) != 0 || (real[root_len] != '\0' && real[root_len] != '/')) {
+		reply_status(c, "403 Forbidden", "outside the card");
+		return;
+	}
+	if (strlen(real) >= SONIXLINK_PATH_MAX) {
+		// The cache keys are this long; a path that does not fit cannot be
+		// held under its own name.
+		reply_status(c, "404 Not Found", "no artwork");
+		return;
+	}
+
 	if (max_side) {
 		pthread_mutex_lock(&art_lock);
 		art_last_side = max_side;
 		art_last_asked_ms = now_ms();
-		art_entry_t *e = art_find(path, max_side);
+		art_entry_t *e = art_find(real, max_side);
 		if (e) {
 			e->used_ms = now_ms();
 			if (e->missing) {
@@ -1931,7 +1984,7 @@ static void route_art(client_t *c, const char *query) {
 			pthread_mutex_unlock(&art_lock);
 			return;
 		}
-		art_queue_locked(path, max_side);
+		art_queue_locked(real, max_side);
 		pthread_mutex_unlock(&art_lock);
 		// Not ready: asked again shortly. Retry-After in milliseconds is not
 		// HTTP, so the app's own pace decides.
@@ -1941,7 +1994,7 @@ static void route_art(client_t *c, const char *query) {
 
 	albumart_t art;
 	memset(&art, 0, sizeof(art));
-	if (!albumart_load_for_file(path, &art) || !art.data || art.size == 0) {
+	if (!albumart_load_for_file(real, &art) || !art.data || art.size == 0) {
 		albumart_free(&art);
 		reply_status(c, "404 Not Found", "no artwork");
 		return;
@@ -2452,6 +2505,9 @@ static void write_client(client_t *c) {
 		ssize_t n = send(c->fd, c->out.data + c->sent, c->out.len - c->sent, MSG_NOSIGNAL);
 		if (n > 0) {
 			c->sent += (size_t)n;
+			// A reply going out is progress too: a long one over a slow link is
+			// not an idle client.
+			c->opened_ms = now_ms();
 			continue;
 		}
 		if (n < 0 && (errno == EINTR)) {
@@ -2486,6 +2542,9 @@ static void write_client(client_t *c) {
 		ssize_t n = send(c->fd, chunk + at, got - at, MSG_NOSIGNAL);
 		if (n > 0) {
 			at += (size_t)n;
+			// The index or the cover going out in pieces: each piece is
+			// progress, however long the whole file takes.
+			c->opened_ms = now_ms();
 			continue;
 		}
 		if (n < 0 && errno == EINTR) {
@@ -2929,9 +2988,10 @@ static void *sonixlink_worker(void *unused) {
 					pthread_mutex_lock(&lock);
 					last_seen_ms = now_ms();
 					pthread_mutex_unlock(&lock);
-					if (c->persistent) {
-						c->opened_ms = now_ms();
-					}
+					// Bytes still arriving are progress, on any connection: a
+					// request or a body may come in pieces, and only silence is
+					// what the timeout below is for.
+					c->opened_ms = now_ms();
 					read_client(c);
 				} else if (revents & POLLOUT) {
 					write_client(c);
@@ -2939,16 +2999,18 @@ static void *sonixlink_worker(void *unused) {
 			}
 		}
 
-		// A connection that arrived and then said nothing holds a slot. Ten
-		// seconds is longer than any request of this protocol takes to arrive;
-		// a Bluetooth link is given longer, between one request and the next.
+		// A connection that has stopped making progress holds a slot. Ten
+		// seconds without a byte either way is longer than any request of this
+		// protocol needs to arrive; a Bluetooth link is given longer, between
+		// one request and the next. `opened_ms` is the last progress, not the
+		// arrival: a body or a file that is still moving is not cut off, and
+		// one that has stalled is, whether or not a reply is waiting on it.
 		for (int i = 0; i < MAX_CLIENTS; i++) {
 			if (clients[i].fd < 0) {
 				continue;
 			}
 			uint32_t idle = now_ms() - clients[i].opened_ms;
-			bool busy = clients[i].out.len > clients[i].sent || clients[i].file;
-			if (clients[i].persistent ? (!busy && idle > PERSISTENT_IDLE_MS) : idle > 10000) {
+			if (idle > (clients[i].persistent ? PERSISTENT_IDLE_MS : 10000)) {
 				client_close(&clients[i]);
 			}
 		}

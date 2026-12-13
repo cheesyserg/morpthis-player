@@ -74,6 +74,11 @@ unsigned audiobookdb_revision(void) {
 static pthread_t scan_thread;
 static volatile bool scan_running;
 static volatile bool scan_cancel;
+// Set when the database stops answering -- a write it will not take, a commit
+// that will not go through. The walk stops on scan_cancel, and this says the
+// stop was a fault rather than the caller giving up: an index left half written
+// is not one to stamp as this scan's.
+static volatile bool scan_db_failed;
 static volatile int scan_found;
 static char scan_root[512];
 
@@ -1344,6 +1349,19 @@ static void book_from_tags(book_t *b, const song_metadata_t *tags) {
 	b->series_part = series_number(tags->series_part, false, NULL);
 }
 
+// A write the card did not take: the rest of the walk would be read for nothing,
+// and the index it leaves behind must not pass for a finished one. A card that
+// has stopped taking writes will refuse every one of the next thousand books for
+// the same reason, so this is said once.
+static void scan_write_failed(void) {
+	if (scan_db_failed) {
+		return;
+	}
+	scan_db_failed = true;
+	scan_cancel = true;
+	fprintf(stderr, "audiobooks: database write failed, stopping the scan\n");
+}
+
 // Under db_lock, inside the scan's transaction.
 static void insert_book(const char *path, const book_t *b) {
 	sqlite3_stmt *stmt = NULL;
@@ -1358,6 +1376,7 @@ static void insert_book(const char *path, const book_t *b) {
 						   "(SELECT resume_file FROM old_state WHERE path=?1),"
 						   "(SELECT resume_pos FROM old_state WHERE path=?1))",
 						   -1, &stmt, NULL) != SQLITE_OK) {
+		scan_write_failed();
 		return;
 	}
 	sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
@@ -1378,27 +1397,41 @@ static void insert_book(const char *path, const book_t *b) {
 	} else {
 		sqlite3_bind_null(stmt, 10);
 	}
-	sqlite3_step(stmt);
+	if (sqlite3_step(stmt) != SQLITE_DONE) {
+		scan_write_failed();
+	}
 	sqlite3_finalize(stmt);
 
 	scan_found++;
-	if (scan_found % SCAN_COMMIT_EVERY == 0) {
-		exec("COMMIT");
+	if (!scan_db_failed && scan_found % SCAN_COMMIT_EVERY == 0) {
+		bool ok = exec("COMMIT");
+		// Give the pages back rather than letting the cache stay at its limit
+		// for the rest of the scan.
 		sqlite3_db_release_memory(db);
-		exec("BEGIN");
+		ok = exec("BEGIN") && ok;
+		if (!ok) {
+			// Whatever the commit did, the transaction must not be left open:
+			// the next unrelated COMMIT anywhere would otherwise write out half
+			// an abandoned scan.
+			exec("ROLLBACK");
+			scan_write_failed();
+		}
 	}
 }
 
 static void insert_part(const char *path, const char *book, int index, const char *title) {
 	sqlite3_stmt *stmt = NULL;
 	if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO AUDIOBOOK_PARTS(path,book,idx,title) VALUES(?,?,?,?)", -1, &stmt, NULL) != SQLITE_OK) {
+		scan_write_failed();
 		return;
 	}
 	sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_text(stmt, 2, book, -1, SQLITE_TRANSIENT);
 	sqlite3_bind_int(stmt, 3, index);
 	sqlite3_bind_text(stmt, 4, title, -1, SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
+	if (sqlite3_step(stmt) != SQLITE_DONE) {
+		scan_write_failed();
+	}
 	sqlite3_finalize(stmt);
 }
 
@@ -1754,19 +1787,33 @@ static void *scan_thread_func(void *arg) {
 	// The row ids restart at one, so anything holding them is pointing at
 	// other people's books.
 	bump_generation();
-	exec("BEGIN");
+	// A transaction that will not start is already the fault this scan cannot
+	// come back from: the walk below would read the whole card for nothing.
+	bool began = exec("BEGIN");
+	if (!began) {
+		scan_write_failed();
+	}
 	pthread_mutex_unlock(&db_lock);
 
 	scan_directory(scan_root, 0);
 
 	pthread_mutex_lock(&db_lock);
-	exec("COMMIT");
+	// What a failed scan wrote is not the card's index: it is rolled back and
+	// left unstamped, so the next boot asks for the scan again.
+	bool committed = began && !scan_db_failed && exec("COMMIT");
+	if (began && !committed) {
+		exec("ROLLBACK");
+	}
+	if (!committed) {
+		scan_write_failed();
+	}
 	if (db) {
-		if (!scan_cancel) {
+		if (committed && !scan_cancel) {
 			char sql[48];
 			snprintf(sql, sizeof(sql), "PRAGMA user_version=%d", SCHEMA_VERSION);
-			exec(sql);
-			outdated = false;
+			if (exec(sql)) {
+				outdated = false;
+			}
 		}
 		sqlite3_db_release_memory(db);
 	}
@@ -1786,6 +1833,7 @@ bool audiobookdb_scan_start(const char *root) {
 	snprintf(scan_root, sizeof(scan_root), "%s", root);
 	scan_found = 0;
 	scan_cancel = false;
+	scan_db_failed = false;
 	scan_running = true;
 
 	if (pthread_create(&scan_thread, NULL, scan_thread_func, NULL) != 0) {

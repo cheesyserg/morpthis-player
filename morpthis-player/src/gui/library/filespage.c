@@ -604,9 +604,16 @@ static void op_finished(void *user) {
 	rebuild();
 }
 
+// Runs on a thread of its own, except where op_start() could not have one: then
+// it runs on the interface thread and `arg` is the marker saying so, which is
+// the one case allowed to touch LVGL.
 static void *op_worker(void *arg) {
-	(void)arg;
-	thread_be_background("filesop");
+	bool on_gui = arg != NULL;
+	if (!on_gui) {
+		// Only a thread of its own is moved out of the interface's way; the
+		// interface thread is the one every tap is waiting on.
+		thread_be_background("filesop");
+	}
 
 	if (pending_op == OP_MOVE) {
 		// Within one card a move is a rename and costs nothing. Across a
@@ -634,12 +641,19 @@ static void *op_worker(void *arg) {
 		op_ok = copy_tree(op_source, op_target);
 	}
 
-	if (!gui_post(op_finished, NULL)) {
-		// The queue was full, which leaves the modal up over a finished job.
-		// Nothing else can take it down, so it is taken down from here and the
-		// list is left to the next thing that rebuilds it.
-		op_ok = false;
-		pending_op = OP_NONE;
+	if (on_gui) {
+		// Nothing was posted because nothing had to be: the job ran inside
+		// op_start(), on the thread that owns the modal and the timer.
+		op_finished(NULL);
+		return NULL;
+	}
+
+	// The ring can be full, and gui_post() is the only way back to the interface
+	// thread -- which drains it every loop -- so wait for room rather than leave
+	// the modal standing over a finished job, swallowing every tap. Nothing of
+	// LVGL is touched from here, and pending_op belongs to the other thread.
+	while (!gui_post(op_finished, NULL)) {
+		usleep(20 * 1000);
 	}
 	return NULL;
 }
@@ -656,8 +670,9 @@ static void op_start(void) {
 	if (pthread_create(&thread, NULL, op_worker, NULL) != 0) {
 		// No thread to be had: do it here rather than not at all, and accept
 		// the pause. No timer either: nothing would run it, since the interface
-		// thread is the one inside the copy.
-		op_worker(NULL);
+		// thread is the one inside the copy -- and the marker is what tells
+		// op_worker() that the modal can be taken down from there when it ends.
+		op_worker((void *)1);
 		return;
 	}
 	pthread_detach(thread);

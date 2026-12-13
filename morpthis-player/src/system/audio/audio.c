@@ -2676,6 +2676,12 @@ static void play_wav_file(const char *filepath) {
 		return;
 	}
 
+	// How much the two buffers hold, as opposed to what the sink now calls a
+	// period: a reroute and the -EIO reopen in pcm_write_recover each take the
+	// new period from ALSA, and only the unpause path below grows the buffers
+	// to match. The read must stay inside the allocation either way.
+	snd_pcm_uframes_t buffer_period = period_size;
+
 	// int64_t and not long: on the device (MIPS o32) long is 32 bit, and this
 	// counts PCM bytes. At 44.1 kHz 16-bit stereo that is 176,400 bytes a
 	// second, so a 32-bit sign flips after three and three quarter hours --
@@ -2874,6 +2880,7 @@ static void play_wav_file(const char *filepath) {
 							break;
 						}
 						buffer = bigger;
+						buffer_period = new_period; // both buffers hold this much now
 					}
 					period_size = new_period;
 					fprintf(stderr, "audio[%ld]: device taken back for the unpause\n", log_ms());
@@ -2911,7 +2918,12 @@ static void play_wav_file(const char *filepath) {
 		// metadata, not audio.
 		health_mark(&health);
 		int64_t left = info.data_size - read_pos;
-		size_t want = period_size * (size_t)src_frame_bytes;
+		// The period can have grown under this loop -- a reroute, or the reopen
+		// in pcm_write_recover -- while the buffers were allocated once from the
+		// first one. Read no further than what they actually hold.
+		snd_pcm_uframes_t read_period =
+			period_size > buffer_period ? buffer_period : period_size;
+		size_t want = read_period * (size_t)src_frame_bytes;
 		if ((int64_t)want > left) {
 			want = left > 0 ? (size_t)left : 0;
 		}

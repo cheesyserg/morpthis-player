@@ -311,6 +311,10 @@ int library_for_each_ordered(library_list_t kind, library_filter_t filter, const
 // False when the file is not in the index; `out` untouched then.
 bool library_track_title(const char *path, char *out, size_t out_size);
 
+// Whether the path names a track the index holds, which is what makes a
+// playlist entry with `present` cleared still show (see PLAYLIST_SHOWN).
+bool library_track_present(const char *path);
+
 // An album is its name AND whose it is: two records called "Greatest Hits" by
 // two different artists are two albums. Whose is the album artist, the artist
 // on a file that has no album artist, and the folder on a file that has

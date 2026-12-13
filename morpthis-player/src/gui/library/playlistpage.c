@@ -103,7 +103,11 @@ static void *batch_worker(void *arg) {
 		}
 	}
 	pthread_mutex_unlock(&batch_lock);
-	gui_post(batch_done_cb, b);
+	// The ring can be full; the interface drains it every loop, so waiting for
+	// room is what keeps the busy card from being stranded.
+	while (!gui_post(batch_done_cb, b)) {
+		usleep(20 * 1000);
+	}
 	return NULL;
 }
 
@@ -222,7 +226,10 @@ static void *fav_worker(void *arg) {
 	free(rows);
 	free(titles);
 	free(artists);
-	gui_post(fav_done_cb, b);
+	// As in batch_worker(): wait for room rather than leave the busy card up.
+	while (!gui_post(fav_done_cb, b)) {
+		usleep(20 * 1000);
+	}
 	return NULL;
 }
 

@@ -41,7 +41,7 @@ void playlists_init(const char *sd_root) {
 	}
 	snprintf(card_root, sizeof(card_root), "%s", sd_root);
 	snprintf(dir_path, sizeof(dir_path), "%s/Playlist", sd_root);
-	snprintf(playlist_data_path, sizeof(dir_path), "%s/playlist_data", sd_root);
+	snprintf(playlist_data_path, sizeof(playlist_data_path), "%s/playlist_data", sd_root);
 }
 
 const char *playlists_dir(void) { return dir_path; }
@@ -702,13 +702,19 @@ int playlists_load(const char *name, char ***paths_out, char ***titles_out, char
 			break;
 		}
 		for (int i = 0; i < got && count < capacity; i++) {
-			if (!page[i].present) {
+			// The page holds every entry; a row is shown when it is marked
+			// present or the library still has the track (PLAYLIST_SHOWN).
+			if (!page[i].present && !library_track_present(page[i].path)) {
 				continue;
 			}
 			paths[count] = strdup(page[i].path);
 			titles[count] = strdup(page[i].title);
 			artists[count] = page[i].artist[0] ? strdup(page[i].artist) : NULL;
 			if (!paths[count] || !titles[count]) {
+				// The row was not counted, so nothing below will free these.
+				free(paths[count]);
+				free(titles[count]);
+				free(artists[count]);
 				goto done;
 			}
 			count++;

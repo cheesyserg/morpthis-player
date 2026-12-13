@@ -1566,6 +1566,23 @@ bool library_track_title(const char *path, char *out, size_t out_size) {
 	return found;
 }
 
+bool library_track_present(const char *path) {
+	if (!path || !path[0]) {
+		return false;
+	}
+
+	pthread_mutex_lock(&db_lock);
+	bool found = false;
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT 1 FROM MEDIA_TABLE WHERE path=? LIMIT 1", -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+		found = sqlite3_step(stmt) == SQLITE_ROW;
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return found;
+}
+
 // Title and artist in one go, for a list built from paths rather than from a
 // query -- a playlist. The scan already put both in the row, so a lookup here
 // costs one indexed SELECT instead of opening the file and parsing its tags.
@@ -1939,7 +1956,10 @@ int library_fav_add_many(const library_fav_row_t *rows, int count) {
 	pthread_mutex_lock(&db_lock);
 	int starred = 0;
 	if (db) {
-		exec("BEGIN");
+		// A savepoint and not BEGIN: a scan holds a transaction open across the
+		// whole card, and a nested BEGIN would fail -- the COMMIT below would
+		// then end the scan's batch instead of this one.
+		bool saved = exec("SAVEPOINT fav_add_many");
 		sqlite3_stmt *stmt = NULL;
 		bool ok = sqlite3_prepare_v2(db,
 									 "INSERT OR IGNORE INTO FAVOURITES(path,name,artist,added_at)"
@@ -1958,7 +1978,14 @@ int library_fav_add_many(const library_fav_row_t *rows, int count) {
 			sqlite3_reset(stmt);
 		}
 		sqlite3_finalize(stmt);
-		exec(ok ? "COMMIT" : "ROLLBACK");
+		if (saved) {
+			if (ok) {
+				exec("RELEASE fav_add_many");
+			} else {
+				exec("ROLLBACK TO fav_add_many");
+				exec("RELEASE fav_add_many");
+			}
+		}
 		if (!ok) {
 			starred = 0;
 		}
@@ -1976,7 +2003,8 @@ int library_fav_remove_many(const char *const *paths, int count) {
 	pthread_mutex_lock(&db_lock);
 	int removed = 0;
 	if (db) {
-		exec("BEGIN");
+		// A savepoint, for the reason given at library_fav_add_many().
+		bool saved = exec("SAVEPOINT fav_remove_many");
 		sqlite3_stmt *stmt = NULL;
 		bool ok = sqlite3_prepare_v2(db, "DELETE FROM FAVOURITES WHERE path=?", -1, &stmt, NULL) == SQLITE_OK;
 		for (int i = 0; i < count && ok; i++) {
@@ -1989,7 +2017,14 @@ int library_fav_remove_many(const char *const *paths, int count) {
 			sqlite3_reset(stmt);
 		}
 		sqlite3_finalize(stmt);
-		exec(ok ? "COMMIT" : "ROLLBACK");
+		if (saved) {
+			if (ok) {
+				exec("RELEASE fav_remove_many");
+			} else {
+				exec("ROLLBACK TO fav_remove_many");
+				exec("RELEASE fav_remove_many");
+			}
+		}
 		if (!ok) {
 			removed = 0;
 		}
@@ -5340,8 +5375,11 @@ static int update_take_out(const walk_t *w) {
 	}
 
 	int removed = 0;
+	// Only a BEGIN that took has anything to roll back: a bare ROLLBACK after a
+	// failed one would end whatever transaction was already open.
+	bool began = exec("BEGIN");
 	sqlite3_stmt *del = NULL;
-	if (exec("BEGIN") && sqlite3_prepare_v2(db, "DELETE FROM MEDIA_TABLE WHERE rowid = ?1", -1, &del, NULL) == SQLITE_OK) {
+	if (began && sqlite3_prepare_v2(db, "DELETE FROM MEDIA_TABLE WHERE rowid = ?1", -1, &del, NULL) == SQLITE_OK) {
 		for (int i = 0; i < w->gone.count; i++) {
 			sqlite3_bind_int64(del, 1, w->gone.ids[i]);
 			sqlite3_step(del);
@@ -5385,7 +5423,9 @@ static int update_take_out(const walk_t *w) {
 		}
 	} else {
 		sqlite3_finalize(del);
-		exec("ROLLBACK");
+		if (began) {
+			exec("ROLLBACK");
+		}
 	}
 	pthread_mutex_unlock(&db_lock);
 
@@ -6660,7 +6700,8 @@ bool library_playlist_move(const char *name, int from, int to) {
 	ok = keys != NULL && got == span;
 
 	if (ok) {
-		exec("BEGIN");
+		// A savepoint, for the reason given at library_fav_add_many().
+		bool saved = exec("SAVEPOINT playlist_move");
 		sqlite3_stmt *stmt = NULL;
 		ok = sqlite3_prepare_v2(db, write_sql, -1, &stmt, NULL) == SQLITE_OK;
 
@@ -6702,7 +6743,14 @@ bool library_playlist_move(const char *name, int from, int to) {
 		}
 
 		sqlite3_finalize(stmt);
-		exec(ok ? "COMMIT" : "ROLLBACK");
+		if (saved) {
+			if (ok) {
+				exec("RELEASE playlist_move");
+			} else {
+				exec("ROLLBACK TO playlist_move");
+				exec("RELEASE playlist_move");
+			}
+		}
 		if (ok) {
 			bump_generation(GEN_PLAYLISTS);
 		}
@@ -6799,7 +6847,8 @@ int library_playlist_remove_positions(const char *name, const int *positions, in
 			sqlite3_finalize(stmt);
 		}
 
-		exec("BEGIN");
+		// A savepoint, for the reason given at library_fav_add_many().
+		bool saved = exec("SAVEPOINT playlist_remove_positions");
 		bool ok = sqlite3_prepare_v2(db, delete_sql, -1, &stmt, NULL) == SQLITE_OK;
 		for (int i = 0; i < found && ok; i++) {
 			sqlite3_bind_int64(stmt, 1, keys[i]);
@@ -6808,7 +6857,14 @@ int library_playlist_remove_positions(const char *name, const int *positions, in
 			sqlite3_reset(stmt);
 		}
 		sqlite3_finalize(stmt);
-		exec(ok ? "COMMIT" : "ROLLBACK");
+		if (saved) {
+			if (ok) {
+				exec("RELEASE playlist_remove_positions");
+			} else {
+				exec("ROLLBACK TO playlist_remove_positions");
+				exec("RELEASE playlist_remove_positions");
+			}
+		}
 		if (!ok) {
 			removed = 0;
 		}
@@ -6977,7 +7033,10 @@ void library_queue_save(const char *const *paths, int count, int current_index, 
 		return;
 	}
 
-	sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+	// A savepoint and not BEGIN, for the reason given at
+	// library_queue_save_query(): a scan holds a transaction open across the
+	// whole card, and the COMMIT below would then end the scan's batch.
+	bool saved = exec("SAVEPOINT queue_save_rows");
 	sqlite3_exec(db, "DELETE FROM PLAYBACK_QUEUE", NULL, NULL, NULL);
 	// The two forms are exclusive: a queue written out as rows has to retire
 	// whichever query was standing, or the next boot would restore that instead
@@ -7010,7 +7069,9 @@ void library_queue_save(const char *const *paths, int count, int current_index, 
 		sqlite3_finalize(stmt);
 	}
 
-	sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+	if (saved) {
+		exec("RELEASE queue_save_rows");
+	}
 	pthread_mutex_unlock(&db_lock);
 }
 

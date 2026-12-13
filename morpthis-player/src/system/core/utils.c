@@ -54,27 +54,53 @@ uint64_t utils_isqrt64(uint64_t v) {
 	return root;
 }
 
+// Read to the end rather than to a size the file claims: fseek()/ftell() are no
+// use on the files this is asked about. procfs reports a size of nought for
+// everything in it (/proc/bus/input/devices is one), and a node that cannot seek
+// at all answers -1 -- which as an allocation size is either nothing or SIZE_MAX.
+// Chunks of 4096, doubled as needed, is the whole of it.
+#define READ_FILE_CHUNK 4096
+
 char *read_file_content(const char *filename) {
 	FILE *file = fopen(filename, "rb");
 	if (file == NULL) {
 		return NULL;
 	}
 
-	fseek(file, 0, SEEK_END);
-	long filesize = ftell(file);
-	fseek(file, 0, SEEK_SET);
-
-	char *content = (char *)malloc(filesize + 1); // +1 for the null terminator
+	size_t cap = READ_FILE_CHUNK;
+	char *content = (char *)malloc(cap + 1); // +1 for the null terminator
 	if (content == NULL) {
 		fclose(file);
 		return NULL;
 	}
 
-	// Terminate at what was actually read, which can be short of filesize.
-	size_t bytes_read = fread(content, 1, filesize, file);
-	content[bytes_read] = '\0';
+	size_t bytes_read = 0;
+	for (;;) {
+		bytes_read += fread(content + bytes_read, 1, cap - bytes_read, file);
+		if (bytes_read < cap) {
+			break; // short of the buffer: the end of the file, or an error below
+		}
+		char *grown = realloc(content, cap * 2 + 1);
+		if (grown == NULL) {
+			free(content);
+			fclose(file);
+			return NULL;
+		}
+		content = grown;
+		cap *= 2;
+	}
 
+	// A read that failed says nothing it is safe to use: the buffer holds
+	// whatever came before the error, which is not the file.
+	bool failed = ferror(file) != 0;
 	fclose(file);
+	if (failed) {
+		free(content);
+		return NULL;
+	}
+
+	// Terminate at what was actually read, which is short of capacity by design.
+	content[bytes_read] = '\0';
 
 	return content;
 }

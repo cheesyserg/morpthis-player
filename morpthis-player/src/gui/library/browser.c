@@ -10,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "lvgl/lvgl.h"
 
@@ -813,7 +814,15 @@ static void *gather_worker(void *arg) {
 	for (int i = 0; i < g->root_count && more; i++) {
 		more = g->root_is_dir[i] ? gather_walk(g, g->roots[i], 0) : gather_add(g, g->roots[i]);
 	}
-	gui_post(gather_done_cb, g);
+	// The queue can be full, and this is the only way back to the interface
+	// thread -- which drains it every loop -- so the pass is worth waiting for
+	// rather than giving up: a dropped post leaks the gather and leaves
+	// `gathering` set, which stops every later selection. Being on a thread of
+	// its own is what makes the wait safe; a call with no thread to be had is
+	// reported straight to gather_done_cb() by selection_send().
+	while (!gui_post(gather_done_cb, g)) {
+		usleep(20 * 1000);
+	}
 	return NULL;
 }
 

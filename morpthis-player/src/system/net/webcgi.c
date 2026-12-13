@@ -1,6 +1,7 @@
 #include "webcgi.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -153,21 +154,30 @@ int webcgi_main(void) {
 	char hidden_flag[8] = "";
 	bool hidden = query_value(query, "hidden", hidden_flag, sizeof(hidden_flag)) && hidden_flag[0] == '1';
 
-	// Same rule as the programs this stands in for: below /data/mnt, and no
-	// climbing out of it. This runs as root (thttpd's user= says so), so without
-	// the check the transfer page could ask for a listing of /etc.
-	if (strncmp(path, CGI_ROOT, strlen(CGI_ROOT)) != 0 || strstr(path, "/../") != NULL) {
-		fail("path not allowed");
-		return 1;
-	}
-
 	// One trailing slash, however many arrived.
 	size_t len = strlen(path);
 	while (len > 1 && path[len - 1] == '/') {
 		path[--len] = '\0';
 	}
 
-	DIR *dir = opendir(path);
+	// Same rule as the programs this stands in for: below /data/mnt, and no
+	// climbing out of it. This runs as root (thttpd's user= says so), so without
+	// the check the transfer page could ask for a listing of /etc. Both paths
+	// are resolved first, so neither ".." nor a link leads out of the root, and
+	// what is opened is what was checked.
+	char real_root[PATH_MAX];
+	char real[PATH_MAX];
+	if (!realpath(CGI_ROOT, real_root) || !realpath(path, real)) {
+		fail("cannot open");
+		return 1;
+	}
+	size_t root_len = strlen(real_root);
+	if (strncmp(real, real_root, root_len) != 0 || (real[root_len] != '\0' && real[root_len] != '/')) {
+		fail("path not allowed");
+		return 1;
+	}
+
+	DIR *dir = opendir(real);
 	if (!dir) {
 		fail("cannot open");
 		return 1;

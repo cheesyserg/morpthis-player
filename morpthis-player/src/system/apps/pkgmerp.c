@@ -308,7 +308,8 @@ bool pkgmerp_unmount(const char *mount_point, char *error, size_t error_size) {
 
 	// One mount may be shared by a scan and a launch. The filesystem goes away
 	// when the last caller lets go.
-	if (--slot->refs > 0) {
+	if (slot->refs > 1) {
+		slot->refs--;
 		pthread_mutex_unlock(&mounts_lock);
 		return true;
 	}
@@ -326,25 +327,32 @@ bool pkgmerp_unmount(const char *mount_point, char *error, size_t error_size) {
 		}
 	}
 
-	if (released) {
-		// AUTOCLEAR would do this on close; doing it explicitly keeps a
-		// failed status ioctl from leaking the device. A failure here is worth
-		// saying out loud: a loop still attached keeps the card's block device
-		// busy, and USB mass storage then cannot unmount the card either.
-		if (ioctl(slot->loop_fd, LOOP_CLR_FD, 0) != 0) {
-			fprintf(stderr, "pkgmerp: LOOP_CLR_FD %s failed: %s\n",
-					slot->loop_device[0] ? slot->loop_device : "?", strerror(errno));
-		}
-		close(slot->loop_fd);
-		slot->loop_fd = -1;
-		slot->refs = 0;
-		slot->used = false;
-		slot->image[0] = '\0';
-		slot->mount_point[0] = '\0';
-		slot->loop_device[0] = '\0';
-		printf("pkgmerp: released %s\n", mount_point);
+	if (!released) {
+		// The slot stays as it was, holding the mount and the one reference
+		// left: the next release tries again, rather than taking a mount that
+		// is still there for a free slot.
+		slot->refs = 1;
+		pthread_mutex_unlock(&mounts_lock);
+		return false;
 	}
 
+	// AUTOCLEAR would do this on close; doing it explicitly keeps a
+	// failed status ioctl from leaking the device. A failure here is worth
+	// saying out loud: a loop still attached keeps the card's block device
+	// busy, and USB mass storage then cannot unmount the card either.
+	if (ioctl(slot->loop_fd, LOOP_CLR_FD, 0) != 0) {
+		fprintf(stderr, "pkgmerp: LOOP_CLR_FD %s failed: %s\n",
+				slot->loop_device[0] ? slot->loop_device : "?", strerror(errno));
+	}
+	close(slot->loop_fd);
+	slot->loop_fd = -1;
+	slot->refs = 0;
+	slot->used = false;
+	slot->image[0] = '\0';
+	slot->mount_point[0] = '\0';
+	slot->loop_device[0] = '\0';
+	printf("pkgmerp: released %s\n", mount_point);
+
 	pthread_mutex_unlock(&mounts_lock);
-	return released;
+	return true;
 }
