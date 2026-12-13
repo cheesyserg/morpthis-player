@@ -628,6 +628,8 @@ bool adb_tcp_get_enabled(void) { return tcp_wanted; }
 // What a start that never came up owes the user: a line saying so, and the
 // switch put back the way it was. On the interface thread, because the config
 // is not made for two threads and this is reached from the apply one.
+static void adb_tcp_record(bool enabled);
+
 static void adb_tcp_failed_cb(void *unused) {
 	(void)unused;
 	adb_tcp_record(false);
