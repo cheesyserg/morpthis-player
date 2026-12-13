@@ -196,6 +196,14 @@ static const char *const SCHEMA_INDEXES[] = {
 	// a name per entry is one per row.
 	"CREATE INDEX IF NOT EXISTS media_path_idx ON MEDIA_TABLE(path)",
 	"CREATE INDEX IF NOT EXISTS media_album_idx ON MEDIA_TABLE(album)",
+	// And by the album key -- but only for the tracks that have none, which is
+	// the one question asked of this column at open (album_keys_fill()'s "WHERE
+	// album_key IS NULL"): on an index written before the column existed that
+	// question is every row of the table, and on one written after it the answer
+	// is nothing. A scan writes the key with every row, so nothing lands in the
+	// index and updating a track costs nothing for it; what it saves is the walk
+	// of the card per open, which is a lookup of an index that holds no rows.
+	"CREATE INDEX IF NOT EXISTS media_album_key_missing ON MEDIA_TABLE(album_key) WHERE album_key IS NULL",
 	"CREATE INDEX IF NOT EXISTS media_artist_idx ON MEDIA_TABLE(artist)",
 	"CREATE INDEX IF NOT EXISTS media_album_artist_idx ON MEDIA_TABLE(album_artist)",
 	"CREATE INDEX IF NOT EXISTS media_year_idx ON MEDIA_TABLE(year)",
@@ -1453,9 +1461,28 @@ static int count_rows(const char *sql) {
 	return count;
 }
 
+// How many tracks the index holds. A scan and an update run both write the
+// answer down when they finish ("One row so the count is readable without
+// walking the table"), so this is a read of a row rather than a walk of the
+// card: the SonixLink app asks every 200 ms, and COUNT(*) over a card's worth of
+// rows is the whole card every time. A database written before that row existed
+// -- one no scan has been through since the upgrade -- has none, and counting is
+// then the only answer there is.
 int library_track_count(void) {
 	pthread_mutex_lock(&db_lock);
-	int count = count_rows("SELECT COUNT(*) FROM MEDIA_TABLE");
+	int count = 0;
+	bool written = false;
+	sqlite3_stmt *stmt = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT cn FROM COUNT_TABLE LIMIT 1", -1, &stmt, NULL) == SQLITE_OK) {
+		if (sqlite3_step(stmt) == SQLITE_ROW) {
+			count = sqlite3_column_int(stmt, 0);
+			written = true;
+		}
+		sqlite3_finalize(stmt);
+	}
+	if (!written) {
+		count = count_rows("SELECT COUNT(*) FROM MEDIA_TABLE");
+	}
 	pthread_mutex_unlock(&db_lock);
 	return count;
 }
@@ -5258,15 +5285,27 @@ static void update_retagged(walk_t *w) {
 		return;
 	}
 
+	// Prepared once rather than once a slice: the statement never changes, and a
+	// card's worth of rows is a hundred slices. Finalized below, after the loop
+	// whichever way it ends.
+	const char *sql = "SELECT rowid, path, mtime FROM MEDIA_TABLE WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	bool prepared = db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
+	pthread_mutex_unlock(&db_lock);
+	if (!prepared) {
+		free(slice);
+		return;
+	}
+
 	char last_file[600] = "";
 	sqlite3_int64 after = 0;
 	int changed_files = 0;
 	while (!scan_cancel && !w->full) {
 		int n = 0;
 		pthread_mutex_lock(&db_lock);
-		sqlite3_stmt *stmt = NULL;
-		if (db && sqlite3_prepare_v2(db, "SELECT rowid, path, mtime FROM MEDIA_TABLE WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-									 -1, &stmt, NULL) == SQLITE_OK) {
+		if (db) {
+			sqlite3_reset(stmt);
 			sqlite3_bind_int64(stmt, 1, after);
 			sqlite3_bind_int(stmt, 2, RETAG_SLICE);
 			while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -5276,7 +5315,6 @@ static void update_retagged(walk_t *w) {
 				snprintf(slice[n].path, sizeof(slice[n].path), "%s", path ? path : "");
 				n++;
 			}
-			sqlite3_finalize(stmt);
 		}
 		pthread_mutex_unlock(&db_lock);
 		if (n == 0) {
@@ -5311,6 +5349,10 @@ static void update_retagged(walk_t *w) {
 			changed_files++;
 		}
 	}
+	// Both ways the loop can end -- the walk full, the card gone -- land here.
+	pthread_mutex_lock(&db_lock);
+	sqlite3_finalize(stmt);
+	pthread_mutex_unlock(&db_lock);
 	free(slice);
 	if (changed_files > 0) {
 		printf("library: %d indexed file(s) changed since they were read\n", changed_files);

@@ -335,7 +335,37 @@ static void refresh_app_now_playing(void) {
 	lv_obj_set_hidden(np_star_btn, true);
 }
 
-static void refresh_now_playing_card(void) {
+// Whether the track on the card is a favourite, and the path that answer
+// belongs to.
+//
+// The card is repainted from a 700 ms poll, and asking the library that often
+// means a query against the favourites table nearly twice a second for an
+// answer that only changes when somebody taps a star. So it is asked once per
+// track: the path is the memo's key, and a track change re-reads it by itself.
+//
+// Which is not quite enough on its own, because a star can be tapped somewhere
+// else -- the player's own, the track menu's -- while this panel is closed, and
+// the path does not change across that. `force` asks again anyway, and the two
+// places that pass it are the two that know the answer can have moved behind
+// this card's back: the panel opening (panel_prepare), and this panel's own star
+// (star_cb). An empty path has no row to find and is never asked about.
+static char fav_path[512];
+static bool fav_cached;
+static bool fav_contains(const char *path, bool force) {
+	if (!path[0]) {
+		fav_path[0] = '\0';
+		return false;
+	}
+	if (force || strcmp(path, fav_path) != 0) {
+		snprintf(fav_path, sizeof(fav_path), "%s", path);
+		fav_cached = library_fav_contains(path);
+	}
+	return fav_cached;
+}
+
+// `force` re-reads the star rather than trusting what the last pass was told;
+// see fav_contains() for the two callers that need it.
+static void refresh_now_playing_card(bool force) {
 	if (apphost_audio_active()) {
 		refresh_app_now_playing();
 		return;
@@ -400,7 +430,7 @@ static void refresh_now_playing_card(void) {
 	lv_obj_set_style_image_recolor(np_play_icon, theme()->accent, 0);
 	lv_obj_set_style_image_recolor_opa(np_play_icon, LV_OPA_COVER, 0);
 
-	bool fav = state.current_file[0] && library_fav_contains(state.current_file);
+	bool fav = fav_contains(state.current_file, force);
 	iconscale_set_scaled(np_star_icon, fav ? &icon_star_filled : &icon_star, qp_scale(QP_SCALE_NP_SMALL));
 	lv_obj_set_style_image_recolor(np_star_icon, fav ? lv_color_make(246, 211, 45) : lv_color_make(150, 150, 150), 0);
 	lv_obj_set_style_image_recolor_opa(np_star_icon, LV_OPA_COVER, 0);
@@ -412,7 +442,7 @@ static void refresh_audio_buttons(void);
 
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
-	refresh_now_playing_card();
+	refresh_now_playing_card(false);
 	// The circles can be turned off by something other than a tap while the
 	// panel is open -- line out ends when its jack is pulled or when Bluetooth
 	// takes the sound -- so the row is repainted with the card.
@@ -598,7 +628,11 @@ static void panel_prepare(void) {
 	// one) it was created with.
 	theme_apply_slider_knob(brightness_slider);
 
-	refresh_now_playing_card();
+	// Forced: the panel is about to be looked at, and the star may have been
+	// tapped from the player or the track menu since this card last asked. Left
+	// to the poll below, a stale star would stand there for most of a second on
+	// the page that has just been pulled down.
+	refresh_now_playing_card(true);
 	refresh_audio_buttons();
 
 	// The sheet always comes in folded, as Android's does.
@@ -811,11 +845,11 @@ static void play_cb(lv_event_t *e) {
 	(void)e;
 	if (apphost_audio_active()) {
 		apphost_media_button(MORPTHIS_BUTTON_PLAY_PAUSE);
-		refresh_now_playing_card();
+		refresh_now_playing_card(false);
 		return;
 	}
 	player_key_play_pause();
-	refresh_now_playing_card();
+	refresh_now_playing_card(false);
 }
 
 // The control centre is an on-screen control, so its prev/next do what the
@@ -825,22 +859,22 @@ static void next_cb(lv_event_t *e) {
 	(void)e;
 	if (apphost_audio_active()) {
 		apphost_media_button(MORPTHIS_BUTTON_NEXT);
-		refresh_now_playing_card();
+		refresh_now_playing_card(false);
 		return;
 	}
 	player_screen_next();
-	refresh_now_playing_card();
+	refresh_now_playing_card(false);
 }
 
 static void prev_cb(lv_event_t *e) {
 	(void)e;
 	if (apphost_audio_active()) {
 		apphost_media_button(MORPTHIS_BUTTON_PREV);
-		refresh_now_playing_card();
+		refresh_now_playing_card(false);
 		return;
 	}
 	player_screen_prev();
-	refresh_now_playing_card();
+	refresh_now_playing_card(false);
 }
 
 // The card is the way back to the app's own now-playing page. Labels are not
@@ -873,7 +907,9 @@ static void star_cb(lv_event_t *e) {
 	const char *slash = strrchr(state.current_file, '/');
 	const char *title = state.metadata.title[0] ? state.metadata.title : (slash ? slash + 1 : state.current_file);
 	library_fav_toggle(state.current_file, title, state.metadata.artist);
-	refresh_now_playing_card();
+	// Forced: this tap is what just changed the answer, and the path it is
+	// remembered under has not moved.
+	refresh_now_playing_card(true);
 	player_refresh_now_playing(); // the player's own star follows at once
 }
 

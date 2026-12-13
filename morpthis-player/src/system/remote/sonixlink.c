@@ -93,6 +93,14 @@ static uint32_t last_seen_ms;
 static char db_path[600];
 static char thumbs_path[600];
 static char card_root[600];
+// What realpath() makes of card_root, and the root it was resolved from. Every
+// request that names a file on the card is checked against it, and it can only
+// change when the root itself does, so it is kept rather than walked again for
+// each cover, artwork and folder. Under `lock`; dropped by
+// sonixlink_set_card_root() when it is handed a different root.
+static char card_root_real[PATH_MAX];
+static char card_root_real_of[sizeof(card_root)];
+static bool card_root_real_kept;
 static char device_name_text[128];
 
 static sonixlink_state_t g_state;
@@ -331,7 +339,53 @@ void sonixlink_set_card_root(const char *path) {
 	while (n > 1 && card_root[n - 1] == '/') {
 		card_root[--n] = '\0';
 	}
+	// A different root makes the resolved one stale: the next request resolves
+	// the new root and keeps that instead.
+	if (strcmp(card_root_real_of, card_root) != 0) {
+		card_root_real_kept = false;
+	}
 	pthread_mutex_unlock(&lock);
+}
+
+// The card root as the player spells it, and as realpath() resolves it: the
+// first is what paths go out under, the second is what containment is checked
+// against. Resolving it walks every component of the path, and it answers the
+// same thing until the root changes, so it is done here once and kept rather
+// than once per cover, per artwork and per folder.
+//
+// False when there is no root, or it does not resolve: the callers answer that
+// as "no card". `root` is filled in either way, empty when there is none.
+static bool card_root_paths(char *root, size_t root_size, char *real_root, size_t real_size) {
+	pthread_mutex_lock(&lock);
+	snprintf(root, root_size, "%s", card_root);
+	bool kept = card_root_real_kept && strcmp(card_root_real_of, root) == 0;
+	if (kept) {
+		snprintf(real_root, real_size, "%s", card_root_real);
+	}
+	pthread_mutex_unlock(&lock);
+	if (kept) {
+		return real_root[0] != '\0';
+	}
+
+	// Resolved outside the lock: it touches the filesystem, and `lock` is what
+	// every other pass of the worker waits on. What is stored below is stored
+	// only if the root has not moved in the meantime.
+	char resolved[PATH_MAX];
+	bool ok = root[0] != '\0' && realpath(root, resolved) != NULL;
+	if (!ok) {
+		resolved[0] = '\0'; // realpath() leaves nothing behind when it fails
+	}
+
+	pthread_mutex_lock(&lock);
+	if (strcmp(card_root, root) == 0) {
+		snprintf(card_root_real_of, sizeof(card_root_real_of), "%s", root);
+		snprintf(card_root_real, sizeof(card_root_real), "%s", resolved);
+		card_root_real_kept = true;
+	}
+	pthread_mutex_unlock(&lock);
+
+	snprintf(real_root, real_size, "%s", resolved);
+	return ok;
 }
 
 void sonixlink_set_thumbs_path(const char *path) {
@@ -375,9 +429,26 @@ static void read_device_name(char *out, size_t out_size) {
 	snprintf(out, out_size, "%s", DEFAULT_NAME);
 }
 
+// How often the interface list is walked. The Wi-Fi answer above it is read on
+// every pass; this one is the expensive half, and the worker asks five times a
+// second.
+#define LOCAL_ADDRESS_RETRY_MS 1000
+
+// What the last walk of the interface list found, and when it was made. Worker
+// thread only: this is asked from the worker's own pass, nowhere else.
+static uint32_t fallback_asked_ms;
+static bool fallback_asked;
+static char fallback_ip[64]; // empty when the last walk found nothing
+
 // The address to announce. The Wi-Fi module's own answer first; the interface
 // list is the fallback, which is also what makes this work on a desktop where
 // there is no wlan0 to ask about.
+//
+// The fallback walks every interface there is, and a player with no address yet
+// is exactly the one where that walk finds nothing and is repeated on the next
+// pass, five times a second. So it is made at most once a second and its answer
+// stands in between; the Wi-Fi answer is still read every pass, which is what
+// notices the association when it happens.
 static bool local_address(char *out, size_t out_size) {
 	wifi_status_t status;
 	wifi_get_status(&status);
@@ -386,25 +457,34 @@ static bool local_address(char *out, size_t out_size) {
 		return true;
 	}
 
-	struct ifaddrs *list = NULL;
-	if (getifaddrs(&list) != 0) {
-		return false;
+	// The walk is made at most once a second; what it last found answers in
+	// between, and nothing found answers with nothing, as it always has.
+	uint32_t asked = now_ms();
+	if (!fallback_asked || (uint32_t)(asked - fallback_asked_ms) >= LOCAL_ADDRESS_RETRY_MS) {
+		fallback_asked = true;
+		fallback_asked_ms = asked;
+		fallback_ip[0] = '\0';
+
+		struct ifaddrs *list = NULL;
+		if (getifaddrs(&list) == 0) {
+			for (struct ifaddrs *it = list; it; it = it->ifa_next) {
+				if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
+					continue;
+				}
+				if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) {
+					continue;
+				}
+				struct sockaddr_in *in = (struct sockaddr_in *)it->ifa_addr;
+				if (inet_ntop(AF_INET, &in->sin_addr, fallback_ip, sizeof(fallback_ip))) {
+					break;
+				}
+			}
+			freeifaddrs(list);
+		}
 	}
-	bool found = false;
-	for (struct ifaddrs *it = list; it && !found; it = it->ifa_next) {
-		if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) {
-			continue;
-		}
-		if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) {
-			continue;
-		}
-		struct sockaddr_in *in = (struct sockaddr_in *)it->ifa_addr;
-		if (inet_ntop(AF_INET, &in->sin_addr, out, (socklen_t)out_size)) {
-			found = true;
-		}
-	}
-	freeifaddrs(list);
-	return found;
+
+	snprintf(out, out_size, "%s", fallback_ip);
+	return fallback_ip[0] != '\0';
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,15 +1324,13 @@ static void route_cover(client_t *c, const char *query) {
 	}
 
 	char root[sizeof(card_root)];
-	pthread_mutex_lock(&lock);
-	snprintf(root, sizeof(root), "%s", card_root);
-	pthread_mutex_unlock(&lock);
-
-	// Only inside the card: the path is resolved first, so neither ".." nor a
-	// link leads out of it, and what is opened is what was checked.
 	char real_root[PATH_MAX];
 	char real[PATH_MAX];
-	if (!root[0] || !realpath(root, real_root)) {
+
+	// Only inside the card: the path is resolved first, so neither ".." nor a
+	// link leads out of it, and what is opened is what was checked. The root's
+	// own resolved form is kept from one request to the next.
+	if (!card_root_paths(root, sizeof(root), real_root, sizeof(real_root))) {
 		reply_status(c, "404 Not Found", "no card");
 		return;
 	}
@@ -1939,16 +2017,14 @@ static void route_art(client_t *c, const char *query) {
 	}
 
 	char root[sizeof(card_root)];
-	pthread_mutex_lock(&lock);
-	snprintf(root, sizeof(root), "%s", card_root);
-	pthread_mutex_unlock(&lock);
+	char real_root[PATH_MAX];
+	char real[PATH_MAX];
 
 	// Only inside the card: the path is resolved first, so neither ".." nor a
 	// link leads out of it. The resolved path is what the cache is keyed on,
-	// so a key never names one file and load another.
-	char real_root[PATH_MAX];
-	char real[PATH_MAX];
-	if (!root[0] || !realpath(root, real_root)) {
+	// so a key never names one file and load another. The root's own resolved
+	// form is kept from one request to the next.
+	if (!card_root_paths(root, sizeof(root), real_root, sizeof(real_root))) {
 		reply_status(c, "404 Not Found", "no card");
 		return;
 	}
@@ -2175,18 +2251,16 @@ static void browse_read(const char *path, browse_list_t *out) {
 
 static void route_browse(client_t *c, const char *query) {
 	char root[sizeof(card_root)];
-	pthread_mutex_lock(&lock);
-	snprintf(root, sizeof(root), "%s", card_root);
-	pthread_mutex_unlock(&lock);
+	char real_root[PATH_MAX];
+	char real[PATH_MAX];
 
 	char asked[SONIXLINK_PATH_MAX] = "";
 	query_value(query, "path", asked, sizeof(asked));
 
 	// Only inside the card: the path is resolved first, so neither ".." nor a
-	// link leads out of it.
-	char real_root[PATH_MAX];
-	char real[PATH_MAX];
-	if (!root[0] || !realpath(root, real_root)) {
+	// link leads out of it. The root's own resolved form is kept from one
+	// request to the next.
+	if (!card_root_paths(root, sizeof(root), real_root, sizeof(real_root))) {
 		reply_status(c, "404 Not Found", "no card");
 		return;
 	}

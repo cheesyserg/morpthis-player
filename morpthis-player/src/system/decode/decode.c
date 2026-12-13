@@ -618,8 +618,15 @@ static bool aac_fill(decoder_t *dec) {
 		int len = mp4_read_audio_frame(s->mp4, s->frame_index, s->au, s->au_capacity);
 		if (len < 0) {
 			// The buffer was too small; the container said exactly how small,
-			// so grow once and take the same frame again.
-			uint32_t want = (uint32_t)(-len) + 256;
+			// so grow and take the same frame again. Grown geometrically rather
+			// than to the exact frame: a variable-bitrate stream sets a new
+			// maximum every few frames, and reallocating (and copying) for each
+			// one is the slow way to find the largest. At least double, never
+			// less than what this frame needs.
+			uint32_t need = (uint32_t)(-len) + 4096;
+			uint32_t want = s->au_capacity * 2;
+			if (want < need)
+				want = need;
 			unsigned char *grown = realloc(s->au, want);
 			if (!grown)
 				return false;
@@ -675,7 +682,13 @@ static bool alac_fill(decoder_t *dec) {
 	while (s->frame_index < s->frame_total) {
 		int len = mp4_read_audio_frame(s->mp4, s->frame_index, s->au, s->au_capacity);
 		if (len < 0) {
-			uint32_t want = (uint32_t)(-len) + 256;
+			// The same geometric growth as aac_fill(): the frames of a lossless
+			// stream are all different sizes, and a realloc per new maximum is
+			// the slow way to find the largest.
+			uint32_t need = (uint32_t)(-len) + 4096;
+			uint32_t want = s->au_capacity * 2;
+			if (want < need)
+				want = need;
 			unsigned char *grown = realloc(s->au, want);
 			if (!grown)
 				return false;

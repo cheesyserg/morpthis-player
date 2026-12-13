@@ -58,9 +58,39 @@ static char shown_file[512];
 
 static const char *sd_root;
 
+// What the counter and the line under it are saying, so that the two are
+// written only when that has changed. The poll runs five passes a second and the
+// number moves when a file has been read -- seconds apart at best, and minutes
+// apart over a card of any size -- while a label keeps whatever string it is
+// handed, lays itself out again and repaints the page for it. -1 is "nothing
+// written yet", so the first pass always paints.
+//
+// The sentence is part of the key and not only the number: the artwork pass and
+// the scan itself put different words under it, and the page has to say the new
+// ones from the moment the pass begins even when the number has not moved.
+static int shown_count = -1;
+static bool shown_artwork;
+
+// The number on the page, and the line under it. `artwork` picks the sentence --
+// the artwork pass's "N of M", with `art_total` for the M, or the scan's own
+// count of what it has found, which is pluralised by the number.
+static void show_count(int count, bool artwork, int art_total) {
+	if (count == shown_count && artwork == shown_artwork) {
+		return;
+	}
+	shown_count = count;
+	shown_artwork = artwork;
+
+	lv_label_set_text_fmt(count_label, "%d", count);
+	if (artwork) {
+		lv_label_set_text_fmt(status_label, tr("libraryscan_artwork_of"), art_total);
+		return;
+	}
+	lv_label_set_text(status_label, count == 1 ? tr("libraryscan_track_found") : tr("libraryscan_tracks_found"));
+}
+
 static void show_finished(int found) {
-	lv_label_set_text_fmt(count_label, "%d", found);
-	lv_label_set_text(status_label, found == 1 ? tr("libraryscan_track_found") : tr("libraryscan_tracks_found"));
+	show_count(found, false, 0);
 	lv_obj_set_hidden(progress_label, true);
 
 	lv_obj_set_hidden(cancel_button, true);
@@ -85,8 +115,7 @@ static void poll_cb(lv_timer_t *timer) {
 	// with its own total under it.
 	int art_done = 0, art_total = 0;
 	if (library_scan_artwork_state(&art_done, &art_total)) {
-		lv_label_set_text_fmt(count_label, "%d", art_done);
-		lv_label_set_text_fmt(status_label, tr("libraryscan_artwork_of"), art_total);
+		show_count(art_done, true, art_total);
 
 		char line[64];
 		snprintf(line, sizeof(line), "%d%%", art_total ? art_done * 100 / art_total : 0);
@@ -95,8 +124,7 @@ static void poll_cb(lv_timer_t *timer) {
 		return;
 	}
 
-	lv_label_set_text_fmt(count_label, "%d", found);
-	lv_label_set_text(status_label, found == 1 ? tr("libraryscan_track_found") : tr("libraryscan_tracks_found"));
+	show_count(found, false, 0);
 
 	char path[512];
 	library_scan_current_file(path, sizeof(path));
@@ -147,8 +175,11 @@ void libraryscan_begin(void) {
 	// A pass from a previous run must not show through this one's counter.
 	library_scan_artwork_done();
 
-	lv_label_set_text(count_label, "0");
-	lv_label_set_text(status_label, tr("libraryscan_tracks_found"));
+	// The reading is thrown away first, so the two lines are written again from
+	// whatever this run starts with -- nothing, and the scan's own sentence --
+	// and the page cannot open on what the last run finished at.
+	shown_count = -1;
+	show_count(0, false, 0);
 	shown_file[0] = '\0';
 	lv_label_set_text(progress_label, "");
 	lv_obj_set_hidden(progress_label, true);

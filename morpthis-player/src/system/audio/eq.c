@@ -1508,10 +1508,39 @@ static int mseb_bank_build(biquad_t *out, int rate) {
 	return count;
 }
 
+// The search below runs on every rebuild and again each time the settings page
+// draws, and it is not small: 128 probe points, each a product over five
+// biquads, then ten rounds over the lot. Its answer depends on the MSEB settings
+// and on the rate, and on nothing else. Every setter that touches those settings
+// bumps `settings_version` -- enable, value, range and reset all do, and range
+// changes also bring the values back inside it before bumping -- so that number
+// and the rate are an exact key for a one-entry memo.
+//
+// Per thread, because the interface asks at its reference rate while the
+// playback thread asks at the track's own: two threads computing different keys
+// into one entry could leave a value and a key from different answers. Each
+// thread's own entry has one writer, so it is exact; value first and key last,
+// so a reader that finds its own key has already been given its value.
+static __thread int mseb_preamp_rate;
+static __thread unsigned mseb_preamp_version;
+static __thread float mseb_preamp_value;
+
+static void mseb_preamp_remember(int rate, unsigned version, float db) {
+	mseb_preamp_value = db;
+	mseb_preamp_rate = rate;
+	mseb_preamp_version = version;
+}
+
 static float mseb_auto_preamp_db(int rate) {
+	unsigned version = settings_version;
+	if (mseb_preamp_rate == rate && mseb_preamp_version == version) {
+		return mseb_preamp_value;
+	}
+
 	biquad_t bank[MSEB_FILTERS];
 	int count = mseb_bank_build(bank, rate);
 	if (count == 0) {
+		mseb_preamp_remember(rate, version, 0.0f);
 		return 0.0f; // nothing to normalise: unity, the way the stock leaves it
 	}
 
@@ -1571,6 +1600,7 @@ static float mseb_auto_preamp_db(int rate) {
 		}
 	}
 
+	mseb_preamp_remember(rate, version, p);
 	return p;
 }
 
@@ -1781,11 +1811,12 @@ int eq_auto_headroom_tenths(void) {
 }
 
 // The chain runs over a block in passes of up to EQ_PASS_FRAMES frames. A pass
-// first works out the two pre-gains frame by frame, then runs each active
-// filter over every frame of the pass with its coefficients and state held in
-// locals, both channels together. Every sample goes through the same float
-// operations, in the same order, as it would one sample at a time through the
-// whole chain:
+// first settles the two pre-gains -- frame by frame while one of them is still
+// on its way, as one value for the block once both have arrived -- then runs
+// each active filter over every frame of the pass with its coefficients and
+// state held in locals, both channels together. Every sample goes through the
+// same float operations, in the same order, as it would one sample at a time
+// through the whole chain:
 //
 //     x -> * mseb_pregain -> MSEB bank -> * pregain -> geq + peq
 //
@@ -1858,6 +1889,16 @@ static void gain_run_pass(float *buf, int n, int channels, const float *gain) {
 	}
 }
 
+// The same pass with one value for the whole block, which is what the array
+// above amounts to once the glide has nothing left to do. Every sample meets the
+// same float either way, so the two are the same arithmetic and the same bits.
+static void gain_scale_pass(float *buf, int n, int channels, float gain) {
+	int samples = n * channels;
+	for (int i = 0; i < samples; i++) {
+		buf[i] = buf[i] * gain;
+	}
+}
+
 // Both gains move toward their targets a step at a time rather than jumping.
 // The stock MSEB module has no such ramp -- its coefficient is recomputed and
 // used -- so this is a Morpthis choice and a deliberate difference: it changes
@@ -1892,6 +1933,28 @@ static inline void pregain_glide(float step) {
 // One pass through the chain: pass_buf holds `n` frames on the way in and on
 // the way out. The pre-gains advance one step per frame, before that frame.
 static void chain_run_pass(int n, int channels, float step) {
+	// Settled: both gains are exactly on their targets, which the glide reaches
+	// by clamping onto the target rather than stepping over it, so equality is
+	// what "arrived" means. Nothing then changes from one frame of the pass to
+	// the next, and the per-frame arrays would be filled with one value each
+	// only to be read straight back -- so the gains are applied as scalars over
+	// the block instead. A gain of exactly 1.0f is the identity on every float,
+	// so that pass is skipped rather than run as a multiply that changes
+	// nothing; the samples are clamped after the chain either way.
+	if (pregain == pregain_target && mseb_pregain == mseb_pregain_target) {
+		if (mseb_pregain != 1.0f) {
+			gain_scale_pass(pass_buf, n, channels, mseb_pregain);
+		}
+		slots_run_pass(pass_buf, n, channels, 0, MSEB_FILTERS);
+		if (pregain != 1.0f) {
+			gain_scale_pass(pass_buf, n, channels, pregain);
+		}
+		slots_run_pass(pass_buf, n, channels, MSEB_FILTERS, CHAIN_SLOTS);
+		return;
+	}
+
+	// On the way: a slider is moving, so the two gains are worked out frame by
+	// frame exactly as before.
 	for (int i = 0; i < n; i++) {
 		pregain_glide(step);
 		pass_mseb_gain[i] = mseb_pregain;

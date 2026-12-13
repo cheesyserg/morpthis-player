@@ -679,6 +679,46 @@ bool player_queue_position(int *position, int *count) {
 	return true;
 }
 
+// What the three readings under the bar were last written with.
+//
+// formatDoubleSeconds() truncates to whole seconds, so of the poll's two passes
+// a second only every other one has anything new to say about either clock --
+// and a label stores whatever string it is handed, lays its row out for it and
+// repaints the deck, on the pass that changed nothing as much as on the one that
+// did. The queue position moves less often still: it changes when the queue
+// does, which is at a track change.
+//
+// The clocks remember the second they were written at, because that is what the
+// formatter prints; the queue remembers the pair it wrote, 0/0 being the blank
+// label. Comparing the answer against those is most of the saving; the sentinel
+// on top of it is for the passes that have to write whether or not the value has
+// moved -- a seek can land on the same whole second, and a new track can be as
+// long as the one before it (progress_labels_forget).
+#define PROGRESS_SECS_UNWRITTEN UINT32_MAX
+static uint32_t elapsed_shown_secs = PROGRESS_SECS_UNWRITTEN;
+static uint32_t remaining_shown_secs = PROGRESS_SECS_UNWRITTEN;
+static int queue_shown_position = -1;
+static int queue_shown_count = -1;
+
+// The whole second formatDoubleSeconds() will print for `seconds`: the same
+// truncation, made the same way (a value that is not above zero -- a negative,
+// or a NaN -- reads as zero there too), so that what is remembered here and what
+// goes on the label can never disagree about when a clock has moved.
+static uint32_t whole_seconds(double seconds) { return seconds > 0 ? (uint32_t)seconds : 0; }
+
+// The three readings are written again on the next pass.
+//
+// For the paths where the value behind one of them can have moved without the
+// reading itself having been asked: a change of track, and a seek. The drag is
+// the other way round -- it writes the left clock from the finger and leaves the
+// poll to put the truth back -- so it forgets that one as it writes it.
+static void progress_labels_forget(void) {
+	elapsed_shown_secs = PROGRESS_SECS_UNWRITTEN;
+	remaining_shown_secs = PROGRESS_SECS_UNWRITTEN;
+	queue_shown_position = -1;
+	queue_shown_count = -1;
+}
+
 static void update_queue_position(void) {
 	if (!queue_position_label) {
 		return;
@@ -687,12 +727,20 @@ static void update_queue_position(void) {
 	int count = playlist_count();
 	int index = playlist_current_index();
 	bool worth_saying = count > 1 && index >= 0 && !audiobook_mode && !dlna_owns_playback();
+	int position = worth_saying ? (int)playlist_current_entry() + 1 : 0;
+	int shown_count = worth_saying ? count : 0;
+
+	if (position == queue_shown_position && shown_count == queue_shown_count) {
+		return;
+	}
+	queue_shown_position = position;
+	queue_shown_count = shown_count;
 
 	if (!worth_saying) {
 		lv_label_set_text(queue_position_label, "");
 		return;
 	}
-	lv_label_set_text_fmt(queue_position_label, "%d/%d", (int)playlist_current_entry() + 1, count);
+	lv_label_set_text_fmt(queue_position_label, "%d/%d", position, shown_count);
 }
 
 // Works out view_start and view_length for playback at `position` in a file
@@ -743,7 +791,18 @@ static double view_seconds(int value) { return view_start + view_length * value 
 // on the left, total length on the right -- both of the file, or both of the
 // chapter (see view_start).
 static void set_progress_label(double current_secs, double total_secs) {
+	// The stretch the two clocks stand for before this pass moves it. A chapter
+	// boundary reached, or the length of the file arriving, means both of them
+	// are describing something else from here on -- and the numbers could come
+	// out the same, which is why the two are forgotten rather than compared.
+	double was_start = view_start;
+	double was_length = view_length;
 	view_update(current_secs, total_secs);
+	if (view_start != was_start || view_length != was_length) {
+		elapsed_shown_secs = PROGRESS_SECS_UNWRITTEN;
+		remaining_shown_secs = PROGRESS_SECS_UNWRITTEN;
+	}
+
 	double shown = 0;
 	if (view_length > 0) {
 		lv_slider_set_value(progress_slider, view_value(current_secs), LV_ANIM_OFF);
@@ -753,11 +812,19 @@ static void set_progress_label(double current_secs, double total_secs) {
 		}
 	}
 
-	formatDoubleSeconds(shown, progress_label_text, sizeof(progress_label_text));
-	lv_label_set_text(elapsed_label, progress_label_text);
+	uint32_t elapsed = whole_seconds(shown);
+	if (elapsed != elapsed_shown_secs) {
+		elapsed_shown_secs = elapsed;
+		formatDoubleSeconds(shown, progress_label_text, sizeof(progress_label_text));
+		lv_label_set_text(elapsed_label, progress_label_text);
+	}
 
-	formatDoubleSeconds(view_length, progress_label_text, sizeof(progress_label_text));
-	lv_label_set_text(remaining_label, progress_label_text);
+	uint32_t remaining = whole_seconds(view_length);
+	if (remaining != remaining_shown_secs) {
+		remaining_shown_secs = remaining;
+		formatDoubleSeconds(view_length, progress_label_text, sizeof(progress_label_text));
+		lv_label_set_text(remaining_label, progress_label_text);
+	}
 
 	// Written from here because this is the one place that runs on every poll
 	// and on every track change, which is exactly when the answer can move.
@@ -3662,8 +3729,12 @@ static void refresh_now_playing(void) {
 	trackmenu_notify_now_playing();
 
 	// Wind the progress display back to the start straight away, so the bar
-	// never sits at the previous track's position while the new one loads.
+	// never sits at the previous track's position while the new one loads. The
+	// three readings are forgotten first: the new track can be the length of the
+	// old one and start at the same second, and neither of those is a reason to
+	// leave the last track's words under the bar.
 	lv_slider_set_value(progress_slider, 0, LV_ANIM_OFF);
+	progress_labels_forget();
 	set_progress_label(0, 0);
 
 	device_state_t state;
@@ -3965,6 +4036,26 @@ static void track_end_async(void *user) {
 // Playback thread.
 static void track_end_hook(void) { gui_post(track_end_async, NULL); }
 
+// Runs the smoothing only while there is something on screen for it to move.
+//
+// It is a 60 ms timer whose whole job is to carry the bar, the shape of the
+// track and the sung lyric forward between polls, and smooth_timer_cb returns
+// on its first line for a page that is not on show or a panel that is dark. Left
+// running for those, it is sixty wake-ups a second all night on a player put
+// away with the music playing -- the one case this device cannot spare. So the
+// three conditions are answered here, in one place: a track really playing,
+// this sheet up, and the panel lit.
+static void smooth_timer_sync(void) {
+	if (!smooth_timer) {
+		return;
+	}
+	if (progress_running && sheet_open && power_screen_is_on()) {
+		lv_timer_resume(smooth_timer);
+	} else {
+		lv_timer_pause(smooth_timer);
+	}
+}
+
 // Reads the current device state and reconciles the UI against it. This is the
 // single point that keeps the play/pause button and the progress bar from
 // going stale once a track finishes on its own.
@@ -3998,13 +4089,7 @@ static void update_progress(void) {
 	progress_anchor_secs = state.progress_current_secs;
 	progress_anchor_tick = lv_tick_get();
 	progress_running = state.status == AUDIO_STATUS_PLAYING && state.progress_total_secs > 0;
-	if (smooth_timer) {
-		if (progress_running) {
-			lv_timer_resume(smooth_timer);
-		} else {
-			lv_timer_pause(smooth_timer);
-		}
-	}
+	smooth_timer_sync();
 
 	set_progress_label(state.progress_current_secs, current_total_length);
 	wave_refresh(cover_shown_path, state.progress_current_secs);
@@ -4249,6 +4334,14 @@ static void progress_slider_event_cb(lv_event_t *e) {
 
 		device_state_seek(seconds);
 
+		// A new position, so the three readings have nothing to do with what
+		// they said a moment ago -- and the left clock in particular is still
+		// showing the preview this drag wrote. The poll that follows puts the
+		// truth back, and it is left to resume the smoothing as well: the anchor
+		// the smoothing works from is only moved by that same poll, so starting
+		// it here would drag the bar back to where the seek came from.
+		progress_labels_forget();
+
 		lv_timer_resume(progress_slider_timer);
 	}
 
@@ -4258,6 +4351,10 @@ static void progress_slider_event_cb(lv_event_t *e) {
 
 		double seconds = view_seconds(value);
 
+		// The preview is this label's text now, whatever whole second was
+		// written there last: forgotten as it is written, so the poll after the
+		// finger has let go writes the truth even if it is the same second.
+		elapsed_shown_secs = PROGRESS_SECS_UNWRITTEN;
 		formatDoubleSeconds(seconds - view_start, progress_label_text, sizeof(progress_label_text));
 		lv_label_set_text(elapsed_label, progress_label_text);
 
@@ -4659,6 +4756,12 @@ static void sheet_open_run(bool animate) {
 		sheet_cover_page();
 	}
 
+	// The page on show is this one again, so the smoothing starts here as well
+	// as from the poll: waiting for that pass would leave the bar standing still
+	// for up to half a second on the page that is about to be looked at (see
+	// smooth_timer_sync).
+	smooth_timer_sync();
+
 	// What the open costs before anything is drawn. The pass this lands in
 	// always looks expensive and never says why; this splits off the part that
 	// is the player's own doing. If it is small and the pass is not, the cost is
@@ -4691,6 +4794,11 @@ static void sheet_close_run(bool animate) {
 	// The page underneath stays loaded while the sheet covers it, so nothing
 	// tells it to look at its list again.
 	medialist_refresh_visible();
+
+	// Out of sight from here on, so the smoothing has nothing to move until the
+	// sheet comes back: it is stopped now rather than at the next poll, which is
+	// the pass that would otherwise be spent drawing a page nobody can see.
+	smooth_timer_sync();
 
 	if (!animate) {
 		// A slide may have been in the air: it stops here and the page ends up

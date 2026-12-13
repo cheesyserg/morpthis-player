@@ -2,6 +2,7 @@
 
 #include "alac/decomp.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,6 +148,10 @@ int alacdec_decode(alacdec_t *a, const unsigned char *au, int au_len, int32_t *o
 	}
 
 	// The access unit must fit in the buffer together with its zero padding.
+	// The sum is checked first: an au_len close to INT_MAX would wrap it.
+	if (au_len > INT_MAX - INPUT_SLACK) {
+		return 0;
+	}
 	if (au_len + INPUT_SLACK > a->in_capacity) {
 		int want = au_len + INPUT_SLACK;
 		unsigned char *grown = realloc(a->in, (size_t)want);
@@ -157,7 +162,19 @@ int alacdec_decode(alacdec_t *a, const unsigned char *au, int au_len, int32_t *o
 		a->in_capacity = want;
 	}
 	memcpy(a->in, au, (size_t)au_len);
-	memset(a->in + au_len, 0, (size_t)(a->in_capacity - au_len));
+
+	// Only the slack is padding. alac.c reads the bits the frame header asks for
+	// without knowing where the unit ends, so it is given INPUT_SLACK zero bytes
+	// behind it and never looks further; clearing the whole rest of the buffer
+	// instead charged every access unit for the largest one the file has yet
+	// produced. The allocation is calloc'd once and only ever grown, so the
+	// bytes past the slack hold zeros, an older unit, or whatever realloc left
+	// there -- and none of them is read.
+	int pad = a->in_capacity - au_len;
+	if (pad > INPUT_SLACK) {
+		pad = INPUT_SLACK;
+	}
+	memset(a->in + au_len, 0, (size_t)pad);
 
 	int raw_bytes = 0;
 	decode_frame(a->alac, a->in, a->raw, &raw_bytes);

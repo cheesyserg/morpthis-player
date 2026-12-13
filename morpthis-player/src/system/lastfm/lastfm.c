@@ -798,14 +798,22 @@ static void flush_pending(const char *name) {
 	long long now_real = (long long)time(NULL);
 	double now_boot = boot_seconds();
 
+	// Counted in the same walk that stamps them: a play with no time cannot be
+	// written, and the buffer below is a quarter of a megabyte. The worker runs
+	// this on every track change and every ten seconds, and most of those passes
+	// have nothing waiting, so the count decides before anything is allocated.
 	pthread_mutex_lock(&lock);
+	int timed = 0;
 	for (int i = 0; i < pending_count; i++) {
 		if (!pending[i].when && valid) {
 			pending[i].when = now_real - (long long)(now_boot - pending[i].boot_start);
 		}
+		if (pending[i].when) {
+			timed++;
+		}
 	}
 	pthread_mutex_unlock(&lock);
-	if (!card_ready) {
+	if (!card_ready || timed == 0) {
 		return;
 	}
 

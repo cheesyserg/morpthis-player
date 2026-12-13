@@ -118,6 +118,15 @@ static int last_usb_audio_state = -1;
 // moved, and new colours are not a new reading.
 static int last_battery_percent = -2;
 static int last_battery_charging = -1;
+
+// The volume last painted, for the same reason and with the same escape: the
+// number is written from the five-second poll and again from every step of a
+// held volume key, and each write hands the label a string, lays its row out and
+// paints the bar over a reading that is usually the one already on screen.
+// -1 is "nothing painted yet". A theme switch and a change of face both put it
+// back: the first repaints the glyph and the type in other colours, the second
+// draws them at another size, and neither is a reading the poll would notice.
+static int last_volume_percent = -1;
 static lv_timer_t *clock_timer;
 static lv_timer_t *radio_timer;
 
@@ -289,6 +298,17 @@ static void fit_volume_label(void) {
 	lv_obj_set_style_min_width(vol_label, widest, 0);
 }
 
+// A change of face or of text size: the label is measured again, and the reading
+// on it forgotten so the next poll writes it out in the new type at its new
+// width. Nothing is drawn here -- LVGL has already re-rendered the number in the
+// face it now wears -- but a cache that kept the old reading would leave the
+// poll skipping the write, and the number is the one thing on this bar whose
+// width the rest of the row is laid out around (see place_clock).
+static void volume_font_changed(void) {
+	fit_volume_label();
+	last_volume_percent = -1;
+}
+
 // Volume, as a number with the glyph that matches its level.
 void topbar_refresh_volume(int percent) {
 	if (!vol_label) {
@@ -301,6 +321,13 @@ void topbar_refresh_volume(int percent) {
 	if (percent > 100) {
 		percent = 100;
 	}
+
+	// The same reading as the last one: the number, the glyph and the colour are
+	// already what this call would write, so there is nothing here to do.
+	if (percent == last_volume_percent) {
+		return;
+	}
+	last_volume_percent = percent;
 
 	lv_label_set_text_fmt(vol_label, "%d", percent);
 
@@ -941,6 +968,9 @@ void topbar_set_clock_position(int pos) {
 static void topbar_refresh_theme(void) {
 	last_battery_percent = -2;
 	last_battery_charging = -1;
+	// The volume number's colours and its glyph follow the palette, so the next
+	// pass writes it out again whatever it says.
+	last_volume_percent = -1;
 	if (jack_timer) {
 		lv_timer_ready(jack_timer);
 	}
@@ -1101,9 +1131,10 @@ void topbar_init(gui_config_t *cfg) {
 	lv_obj_set_style_text_color(vol_label, lv_color_white(), 0);
 	lv_obj_set_style_text_font(vol_label, topbar_compact ? &font_ui_14 : &font_ui_24, 0);
 	// As wide as the widest reading, so nothing after it moves with the level;
-	// measured again whenever the face or the text size changes.
+	// measured again whenever the face or the text size changes, which is also
+	// when the reading itself has to be written out again.
 	fit_volume_label();
-	fonts_register_change(fit_volume_label);
+	fonts_register_change(volume_font_changed);
 
 	// The jack indicator: appears when headphones are plugged in, theme-coloured
 	// for the 3.5 mm jack and gold for the 4.4 mm balanced one.

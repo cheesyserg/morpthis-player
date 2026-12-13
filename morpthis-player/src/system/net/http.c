@@ -274,6 +274,14 @@ static int connect_to(const char *host, int port, int timeout_secs, http_socket_
 			}
 		}
 		if (connected && (!observe || observe(user, fd))) {
+			// Nagle off, once the socket is up: a request is a header write and,
+			// when there is one, a body write right behind it, and letting the
+			// stack hold the second back to coalesce it costs a round trip on a
+			// link that is already the slow part. A socket that will not take the
+			// option still works, so the failure is not worth reporting. (The
+			// streaming path sets this again before reading, which is harmless.)
+			int one = 1;
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 			break;
 		}
 		if (observe) {

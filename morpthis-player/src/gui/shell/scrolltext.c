@@ -1,6 +1,7 @@
 #include "scrolltext.h"
 
 #include "src/gui/fonts/fonts.h"
+#include "src/system/device/power.h"
 
 #include "lvgl/src/misc/lv_text_ap.h"
 
@@ -273,10 +274,20 @@ static void fade_update(lv_obj_t *label) {
 	// The one timer that decides, for every scrolling label, whether its left
 	// end is a cut or the start of the title. Made when the first overflowing
 	// label turns up, and paused again by the poll once none is left.
+	//
+	// Registered with the power manager as soon as it is made, because what it
+	// decides is only ever seen: it is twelve wake-ups a second, all night, for a
+	// panel that is dark. It is never deleted, and power.c never unregisters, so
+	// the two facts hold together -- the timer lives as long as the program and
+	// the manager holds the pointer for exactly that long.
 	if (entry->masks) {
 		if (!fade_timer) {
 			fade_timer = lv_timer_create(fade_poll_cb, FADE_POLL_MS, NULL);
-		} else {
+			power_pause_in_standby(fade_timer);
+		} else if (power_screen_is_on()) {
+			// A label that overflows again brings the poll back -- but only while
+			// there is something to see it on. Unpaused in the dark it would run
+			// against the manager, which has just stopped it on purpose.
 			lv_timer_resume(fade_timer);
 		}
 	}
