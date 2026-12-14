@@ -20,6 +20,13 @@ lv_obj_t *powersettings_screen;
 #define CHARGE_LIMIT_STEP 5
 #define CHARGE_LIMIT_COUNT 5 // 80, 85, 90, 95, 100
 
+// The AXP2101's charge-current steps above 200 mA are 100 mA; the slider keeps
+// to those, from a slow 100 mA to the charger's 1000 mA maximum. 700 is the
+// selector the stock 780 mA setting actually lands on.
+static const int CHARGE_CURRENT_MA[] = {100, 200, 300, 400, 500, 600, 700, 800, 900, 1000};
+#define CHARGE_CURRENT_COUNT ((int)(sizeof(CHARGE_CURRENT_MA) / sizeof(CHARGE_CURRENT_MA[0])))
+#define CHARGE_CURRENT_DEFAULT 700
+
 // The two LED effect controls, shown only where the SGM31324 can be driven
 // directly (the V1 and the R3 Pro II; the R1's plain LEDs have no such knobs).
 #define LED_BRIGHTNESS_MIN 1
@@ -47,7 +54,8 @@ static lv_obj_t *hold_menu_switch;
 static lv_obj_t *standby_switch;
 static lv_obj_t *plug_wake_switch;
 static lv_obj_t *charge_note;
-static lv_obj_t *axp_limit_switch, *axp_current_switch; // the R1's two, instead of the slider
+static lv_obj_t *axp_limit_switch;
+static lv_obj_t *axp_current_value, *axp_current_slider; // the R1's current slider
 
 // --- reading the saved values ---
 
@@ -59,6 +67,22 @@ static int charge_index(void) {
 	}
 	if (index >= CHARGE_LIMIT_COUNT) {
 		index = CHARGE_LIMIT_COUNT - 1;
+	}
+	return index;
+}
+
+static int charge_current_index(void) {
+	int ma = (int)config_get_int("power", "charge_current_ma", 0);
+	if (ma <= 0) {
+		// A player coming from the old on/off 500 mA switch keeps that choice.
+		ma = config_get_bool("power", "charge_500ma", false) ? 500 : CHARGE_CURRENT_DEFAULT;
+	}
+	int index = (ma - CHARGE_CURRENT_MA[0] + 50) / 100;
+	if (index < 0) {
+		index = 0;
+	}
+	if (index >= CHARGE_CURRENT_COUNT) {
+		index = CHARGE_CURRENT_COUNT - 1;
 	}
 	return index;
 }
@@ -110,7 +134,7 @@ void powersettings_apply(void) {
 	if (axpcharge_applies()) {
 		power_set_charge_limit(100);
 		axpcharge_set(config_get_bool("power", "charge_limit_80", false),
-					  config_get_bool("power", "charge_500ma", false));
+					  CHARGE_CURRENT_MA[charge_current_index()]);
 	} else {
 		power_set_charge_limit(CHARGE_LIMIT_MIN + (charge_index() * CHARGE_LIMIT_STEP));
 	}
@@ -146,7 +170,11 @@ static void refresh_labels(void) {
 	}
 	if (axp_limit_switch) {
 		set_checked(axp_limit_switch, config_get_bool("power", "charge_limit_80", false));
-		set_checked(axp_current_switch, config_get_bool("power", "charge_500ma", false));
+	}
+	if (axp_current_slider) {
+		int index = charge_current_index();
+		lv_slider_set_value(axp_current_slider, index, LV_ANIM_OFF);
+		lv_label_set_text_fmt(axp_current_value, "%d mA", CHARGE_CURRENT_MA[index]);
 	}
 	lv_label_set_text(auto_off_value, tr(AUTO_OFF[auto_off_index()].label));
 
@@ -218,9 +246,10 @@ static void axp_limit_toggled_cb(lv_event_t *e) {
 	refresh_labels();
 }
 
-static void axp_current_toggled_cb(lv_event_t *e) {
+static void axp_current_changed_cb(lv_event_t *e) {
 	(void)e;
-	config_set_bool("power", "charge_500ma", lv_obj_has_state(axp_current_switch, LV_STATE_CHECKED));
+	int index = (int)lv_slider_get_value(axp_current_slider);
+	config_set_int("power", "charge_current_ma", CHARGE_CURRENT_MA[index]);
 	config_save();
 	powersettings_apply();
 	refresh_labels();
@@ -350,7 +379,10 @@ void powersettings_init(gui_config_t *cfg) {
 		lv_obj_add_style(limit_note, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(limit_note, &font_ui_22, 0);
 		lv_label_set_text(limit_note, tr("power_charge_limit_80_note"));
-		settingsrow_toggle(container, "power_charge_500ma", &axp_current_switch, axp_current_toggled_cb);
+		settingsrow_slider(container, "power_charge_current", CHARGE_CURRENT_COUNT, &axp_current_value,
+						   &axp_current_slider, axp_current_changed_cb);
+		lv_slider_set_value(axp_current_slider, charge_current_index(), LV_ANIM_OFF);
+		lv_label_set_text_fmt(axp_current_value, "%d mA", CHARGE_CURRENT_MA[charge_current_index()]);
 	} else {
 		settingsrow_slider(container, "power_charge_limit", CHARGE_LIMIT_COUNT, &charge_value, &charge_slider,
 						   charge_changed_cb);

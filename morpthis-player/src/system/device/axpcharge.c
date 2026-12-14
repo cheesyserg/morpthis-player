@@ -22,7 +22,7 @@ bool axpcharge_applies(void) {
 #ifdef HOST_BUILD
 
 // The simulator has no PMIC: the switches are shown and saved, nothing more.
-void axpcharge_set(bool limit_voltage, bool limit_current) {
+void axpcharge_set(bool limit_voltage, int limit_current) {
 	(void)limit_voltage;
 	(void)limit_current;
 }
@@ -53,12 +53,8 @@ bool axpcharge_holding(void) { return false; }
 #define AXP_USB_CURRENT_NODE "/sys/class/power_supply/usb/constant_charge_current_max"
 #define AXP_USB_INPUT_NODE "/sys/class/power_supply/usb/charge_control_limit_max"
 
-#define AXP_CHARGE_CURRENT_CAP_MA 500
-
-// The charge current found before the cap first lowered it, in mA. A new key
-// rather than the old register-selector one (axp_charge_current): the value
-// here is a current the sysfs interface understands, not a REG62h field.
-#define CURRENT_KEY "axp_charge_current_ma"
+#define AXP_CHARGE_CURRENT_MIN_MA 100
+#define AXP_CHARGE_CURRENT_MAX_MA 1000
 
 // REG64h[2:0], charge target voltage: 1 4.00 V, 2 4.10 V, 3 4.20 V, 4 4.35 V,
 // 5 4.40 V. The R1's axp2101.sh loads the driver with
@@ -72,7 +68,8 @@ bool axpcharge_holding(void) { return false; }
 #define REASSERT_MS 5000
 
 static bool configured;
-static bool want_voltage, want_current;
+static bool want_voltage;
+static int want_current_ma;
 static bool holding;
 static long long next_ms;
 
@@ -158,36 +155,32 @@ static bool set_field(uint8_t reg, uint8_t mask, uint8_t target) {
 	return (v & mask) == target;
 }
 
-// On: a charge current above the cap is saved, then lowered through the
-// driver's property; one already at or below it is left. Off: the saved
-// current is put back, so a player that never used the switch keeps its own.
+// Writes the requested charge current through the driver's property. A limit
+// of 0 means the slider has no saved value yet: leave the driver alone. The
+// driver clamps and applies the selector; setting the property also updates
+// its cache, which is what makes current_now and constant_charge_current_max
+// agree with the setting.
 static bool apply_current(void) {
+	if (want_current_ma <= 0) {
+		return true;
+	}
+
+	int target = want_current_ma;
+	if (target < AXP_CHARGE_CURRENT_MIN_MA) {
+		target = AXP_CHARGE_CURRENT_MIN_MA;
+	}
+	if (target > AXP_CHARGE_CURRENT_MAX_MA) {
+		target = AXP_CHARGE_CURRENT_MAX_MA;
+	}
+
 	long current = 0;
 	if (!read_long_node(AXP_USB_CURRENT_NODE, &current)) {
 		return false;
 	}
-
-	long saved = config_get_int("power", CURRENT_KEY, -1);
-
-	if (want_current) {
-		if (current <= AXP_CHARGE_CURRENT_CAP_MA) {
-			return true;
-		}
-		if (saved < 0) {
-			saved = current;
-			config_set_int("power", CURRENT_KEY, saved);
-			config_save();
-		}
-		return write_long_node(AXP_USB_CURRENT_NODE, AXP_CHARGE_CURRENT_CAP_MA);
-	}
-
-	if (saved < 0) {
-		return true; // the switch was never used: leave the driver's value alone
-	}
-	if (current == saved) {
+	if (current == target) {
 		return true;
 	}
-	return write_long_node(AXP_USB_CURRENT_NODE, saved);
+	return write_long_node(AXP_USB_CURRENT_NODE, target);
 }
 
 static bool apply_voltage(void) {
@@ -230,18 +223,18 @@ static void log_first_contact(void) {
 	printf("axpcharge: found REG64h=0x%02x, charge current %ld mA, input limit %ld mA\n", volt, current, input);
 }
 
-void axpcharge_set(bool limit_voltage, bool limit_current) {
+void axpcharge_set(bool limit_voltage, int charge_current_ma) {
 	if (!axpcharge_applies()) {
 		return;
 	}
 	log_first_contact();
 	configured = true;
 	want_voltage = limit_voltage;
-	want_current = limit_current;
+	want_current_ma = charge_current_ma;
 	bool ok = apply();
 	next_ms = now_ms() + REASSERT_MS;
-	printf("axpcharge: charge limit %s, 500 mA limit %s%s\n", want_voltage ? "on" : "off",
-		   want_current ? "on" : "off", ok ? "" : " (the PMIC did not take it, retrying)");
+	printf("axpcharge: charge limit %s, charge current %d mA%s\n", want_voltage ? "on" : "off",
+		   want_current_ma, ok ? "" : " (the PMIC did not take it, retrying)");
 }
 
 void axpcharge_tick(void) {

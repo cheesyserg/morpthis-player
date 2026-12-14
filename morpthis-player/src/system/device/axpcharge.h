@@ -5,26 +5,28 @@
 
 // Charging on a player whose AXP2101 PMIC is also its charger: the R1, which
 // has no MP2731. The percentage limit in power.c needs the MP2731's node, so on
-// this player there are two switches instead, both written to the PMIC over
-// I2C (bus 0, address 0x34):
+// this player there are two controls instead:
 //
 //   * the charge limit: target voltage 4.20 V instead of the stock 4.40 V
 //     (REG64h). The charge tapers off and ends on its own at the lower
 //     ceiling, around 80%; the charger itself is never switched off.
-//   * the current limit: charge current at most 500 mA (REG62h). Never raises
-//     a current that is already lower.
+//   * the charge current: the maximum the charger may put into the battery,
+//     in 100 mA steps from 100 to 1000 mA (the AXP2101's constant-current
+//     steps). Set through the driver's power_supply property, so its cache and
+//     sysfs readings follow the setting.
 //
-// Switching either off writes back what was there before. Both are asserted
-// again every few seconds from the power tick.
+// The voltage switch is asserted again every few seconds from the power tick;
+// the charge current is re-asserted with it.
 
 // True on a player charged by the PMIC alone: by the model table when
 // system-info.json names one, otherwise by the MP2731's node being absent.
 // Decides which controls the Power page shows.
 bool axpcharge_applies(void);
 
-// Applies both switches at once. Does nothing where axpcharge_applies() is
-// false.
-void axpcharge_set(bool limit_voltage, bool limit_current);
+// Applies the voltage switch and the charge-current limit at once. The current
+// is clamped to the charger's 100..1000 mA range; 0 leaves the driver's value
+// alone. Does nothing where axpcharge_applies() is false.
+void axpcharge_set(bool limit_voltage, int charge_current_ma);
 
 // Re-asserts the switches, at most every few seconds. Called from the power
 // tick.
