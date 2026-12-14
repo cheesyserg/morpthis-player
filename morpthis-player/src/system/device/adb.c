@@ -701,6 +701,14 @@ static bool adb_tcp_start_locked(int port) {
 	int rc = system("rmdir /dev/usb-ffs/adb 2>/dev/null");
 	(void)rc;
 
+	// adbd decides by access(), not by intent. If the endpoint node survived a
+	// busy unmount it will choose USB and never open 5555, so do not start it and
+	// call the result a listener that is not there.
+	if (access("/dev/usb-ffs/adb/ep0", F_OK) == 0) {
+		fprintf(stderr, "adb: functionfs ep0 is still present; adbd would not choose TCP\n");
+		return false;
+	}
+
 	// The controller is the card reader's while the daemon is TCP-only.
 	usb_gadget_reclaim_from_adb();
 	storage_recheck_card();
