@@ -72,8 +72,11 @@ static void update_adb_row(void) {
 
 	// adbd alive is no longer the same question as this switch being on: with
 	// the wireless listener up the daemon runs for that alone, with the USB
-	// switch off and the controller back with the card reader (see adb.h).
-	bool running = adb_switched_on() && adb_is_running();
+	// switch off and the controller back with the card reader (see adb.h). On
+	// this firmware the two modes are exclusive -- the 4.2 adbd only opens TCP
+	// when it has no USB endpoint -- so the USB row reads off while wireless is
+	// the active mode, even if its saved switch is still on.
+	bool running = adb_switched_on() && adb_is_running() && !adb_tcp_get_enabled();
 
 	// Between the tap and the daemon agreeing with it there are one or two
 	// seconds during which the truth is still the old state. Showing it pulls

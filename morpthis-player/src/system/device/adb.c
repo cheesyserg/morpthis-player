@@ -523,8 +523,10 @@ static void adb_set_tcp_property(int port) {
 static void adb_clear_tcp_property(void) { adb_set_tcp_property(0); }
 
 int adb_tcp_port(void) {
-	long port = config_get_int("system", "adb_tcp_port", ADB_TCP_PORT_DEFAULT);
-	return (port > 0 && port <= 65535) ? (int)port : ADB_TCP_PORT_DEFAULT;
+	// This adbd is Android 4.2 without property support. With no USB endpoint it
+	// falls back to DEFAULT_ADB_LOCAL_TRANSPORT_PORT, which is 5555; there is no
+	// way to ask it for another port from this side.
+	return ADB_TCP_PORT_DEFAULT;
 }
 
 // The same number, written into the file. A developer option that lives in the
@@ -670,52 +672,48 @@ static bool adb_stop_locked(void) {
 
 // Wireless ADB on, under apply_lock.
 //
-// With the USB switch on there is one daemon for the two: its gadget comes off
-// the controller, it is started again with the port set, and the gadget goes
-// back on. With the USB switch off the gadget and its functionfs are built and
-// mounted -- adbd writes its descriptors into them -- and the controller is
-// left alone for the card reader.
+// This firmware's adbd is Android 4.2, built without the property service:
+// service.adb.tcp.port and persist.adb.tcp.port are not read by it, and neither
+// are command-line arguments. What it does do is look for a USB endpoint at
+// startup; if it finds none, it calls local_init(DEFAULT_ADB_LOCAL_TRANSPORT_PORT)
+// and listens on 5555. So wireless mode has to be TCP-first: tear the ADB gadget
+// and its functionfs node down, start adbd with nothing USB to open, and leave
+// the controller to the card reader.
+//
+// It cannot serve USB and TCP at the same time on this build. The USB switch is
+// therefore subordinate while the wireless switch is on; turning wireless off
+// brings USB ADB back if that switch is still set.
 static bool adb_tcp_start_locked(int port) {
-	bool usb = wanted;
+	(void)port; // 5555, fixed by the adbd fallback; see adb_tcp_port()
 
-	if (!configfs_is_ours()) {
-		// The old android_usb gadget, or no configfs at all: there is nothing
-		// here to hang a second daemon on, and the firmware's own script has no
-		// way to be told about a port.
-		fprintf(stderr, "adb: no configfs gadget to hang a wireless daemon on\n");
-		return false;
-	}
+	// This is not a property the daemon reads, but setting it costs nothing and
+	// is what a newer adbd on the same image would use.
+	adb_set_tcp_property(ADB_TCP_PORT_DEFAULT);
 
-	if (usb) {
-		// One controller, one gadget, and the daemon being replaced is holding
-		// it (see usb.h).
-		usb_gadget_yield_to_adb();
-		adb_udc_unbind();
-	}
+	// One daemon, one node. The full stop also unbinds the ADB UDC, waits for
+	// adbd, unmounts functionfs and removes ffs.adb -- exactly what has to be
+	// gone before adbd will choose TCP.
+	adb_gadget_stop();
 
-	bool started = adb_gadget_start(port, usb);
-	bool listening = started && adb_wait_port(port, ADB_TCP_WAIT_MS);
+	// adb_gadget_stop() unmounts /dev/usb-ffs/adb but leaves the directory. adbd
+	// tests for ep0 with access(), not for the mount, so the directory itself is
+	// harmless; ep0 is what has to be gone. Remove the empty mount point anyway.
+	int rc = system("rmdir /dev/usb-ffs/adb 2>/dev/null");
+	(void)rc;
 
-	if (!listening && !usb) {
-		// Nothing here to break, so one more try: an adbd that reads neither the
-		// property nor the environment usually takes the port on its command
-		// line. Not when USB ADB is wanted as well -- a daemon that has to be
-		// fought with would take the USB side down with it, and a wireless
-		// switch that stays off is the smaller loss.
-		fprintf(stderr, "adb: nothing listening on %d after %d ms, retrying without -a -p\n", port, ADB_TCP_WAIT_MS);
-		adb_stop_daemon();
-		adb_spawn_daemon(port, false);
-		adb_wait_daemon();
-		listening = adb_wait_port(port, ADB_TCP_WAIT_MS);
-		// Same reason as in adb_gadget_start(): the daemon may put its gadget
-		// on the controller by itself, and the reader is what should have it.
-		adb_udc_unbind();
-	}
+	// The controller is the card reader's while the daemon is TCP-only.
+	usb_gadget_reclaim_from_adb();
+	storage_recheck_card();
+
+	adb_spawn_daemon(0, false);
+	bool started = adb_wait_daemon();
+	bool listening = started && adb_wait_port(ADB_TCP_PORT_DEFAULT, ADB_TCP_WAIT_MS);
 
 	if (listening) {
-		printf("adb: listening on %d\n", port);
+		printf("adb: listening on %d (TCP-only; no USB endpoint)\n", ADB_TCP_PORT_DEFAULT);
 	} else {
-		fprintf(stderr, "adb: adbd is not listening on %d\n", port);
+		fprintf(stderr, "adb: adbd is %s, but not listening on %d\n", started ? "running" : "not running",
+				ADB_TCP_PORT_DEFAULT);
 	}
 	return listening;
 }
@@ -797,11 +795,24 @@ static bool adb_apply(bool enabled) {
 	// One USB controller, one gadget at a time: hand it over before adbd
 	// starts, take it back once adbd is gone (see usb.h).
 	if (enabled) {
+		// Wireless is a different daemon mode on this firmware: TCP needs the
+		// USB endpoint to be absent, so it cannot also be the USB daemon. Keep
+		// the TCP listener as the one that is up, and leave the controller to
+		// the card reader.
+		if (tcp_wanted) {
+			bool ok = adb_tcp_start_locked(adb_tcp_port());
+			if (!ok) {
+				adb_tcp_start_failed_locked();
+			}
+			pthread_mutex_unlock(&apply_lock);
+			return ok;
+		}
+
 		usb_gadget_yield_to_adb();
 
 		// The wireless switch decides whether the daemon this starts is the one
 		// that serves TCP as well, or whether it has to be replaced for it.
-		int port = tcp_wanted ? adb_tcp_port() : 0;
+		int port = 0;
 		bool started = configfs_is_ours() ? adb_gadget_start(port, true) // the firmware's script would refuse; see above
 										  : run_script(adb_script(), "start");
 		pthread_mutex_unlock(&apply_lock);
