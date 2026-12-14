@@ -240,11 +240,11 @@ static void compact_more_cb(lv_event_t *e) {
 	int active_n = musicsettings_main_tiles(active, MUSIC_TILE_COUNT);
 	popover_item_t items[MUSIC_TILE_COUNT + 2];
 	int n = 0;
-	for (int i = 0; i < active_n && n < MUSIC_TILE_COUNT; i++) {
+	items[n++] = (popover_item_t){"search", compact_search_action, NULL, false};
+	items[n++] = (popover_item_t){"favourites", compact_favourites_action, NULL, false};
+	for (int i = 0; i < active_n && n < MUSIC_TILE_COUNT + 2; i++) {
 		items[n++] = popover_item_for_tile(active[i]);
 	}
-	items[n++] = (popover_item_t){"favourites", compact_favourites_action, NULL, false};
-	items[n++] = (popover_item_t){"search", compact_search_action, NULL, false};
 	popover_show(lv_event_get_target(e), items, n);
 }
 
@@ -489,16 +489,14 @@ static void morpthis_music_populate(void) {
 		bool two_lines = strchr(tr(spec.label), ' ') != NULL;
 		make_browse_button(morpthis_browse_grid, spec.label, spec.icon, spec.tone, two_lines, spec.callback, i);
 	}
-	// Audiobooks is a Music destination now: keep it in the Browse card, next
-	// to the other ways into the library, even if the user saved it below them.
+	if (browse_n < MORPTHIS_BROWSE_COUNT) {
+		make_browse_button(morpthis_browse_grid, "search", &icon_search, THEME_SEMANTIC_AMBER, false,
+						   browse_search_cb, browse_n++);
+	}
 	if (audiobooks_active && !audiobooks_in_browse && browse_n < MORPTHIS_BROWSE_COUNT) {
 		make_browse_button(morpthis_browse_grid, "audiobooks", &icon_files_audiobook, THEME_SEMANTIC_AMBER, false,
 						   browse_audiobooks_cb, browse_n++);
 		audiobooks_in_browse = true;
-	}
-	if (browse_n < MORPTHIS_BROWSE_COUNT) {
-		make_browse_button(morpthis_browse_grid, "search", &icon_search, THEME_SEMANTIC_AMBER, false,
-						   browse_search_cb, browse_n);
 	}
 
 	int row_idx = 0;
