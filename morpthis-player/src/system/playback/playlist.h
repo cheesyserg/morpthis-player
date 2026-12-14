@@ -194,6 +194,14 @@ int playlist_current_index(void); // position in playback order; -1 when empty
 bool playlist_path_at(int index, char *out, size_t out_size);
 bool playlist_set_current(int index);
 
+// Edit the queue from its own page. Both speak playback order, the same order
+// the page shows. Moving keeps every entry and re-anchors the playing track.
+// Removing the playing track is refused -- the UI omits that action -- because
+// playback has no path left to find it by. A library-backed queue is written
+// out as a path list when an entry is removed; moving never materialises it.
+bool playlist_move(int from, int to);
+bool playlist_remove(int index);
+
 // Copies the current track's full path into `out`. Returns false (leaving
 // `out` untouched) if the queue is empty.
 bool playlist_current_path(char *out, size_t out_size);

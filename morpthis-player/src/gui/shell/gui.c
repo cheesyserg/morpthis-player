@@ -11,7 +11,6 @@
 #include "src/gui/library/browser.h"
 #include "src/gui/apps/apphost.h"
 #include "src/gui/apps/appspage.h"
-#include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/settings/ccsettings.h"
 #include "src/gui/nowplaying/chapters.h"
 #include "src/gui/wireless/airplay.h"
@@ -722,7 +721,6 @@ void gui_init(gui_config_t *cfg) {
 	main_menu_init(cfg);
 
 	music_init(cfg);
-	coverflow_init(cfg);
 
 	// wireless section: the two radio pages first, so the section's tiles
 	// have somewhere to point and the control centre's round buttons have a

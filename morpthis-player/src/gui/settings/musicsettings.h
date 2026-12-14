@@ -27,6 +27,9 @@ const char *musicsettings_tile_label(music_tile_id_t id);
 // takes them.
 lv_obj_t *musicsettings_eq_screen(void);
 lv_obj_t *musicsettings_mseb_screen(void);
+// The unified sound-processing hub: graphic EQ, PEQ, MSEB, soundfield,
+// crossfeed, balance and mono.
+lv_obj_t *musicsettings_dsp_screen(void);
 
 // Switches those two on or off from outside (the control centre's quick
 // buttons), keeping the pages' own switches and sliders in step.

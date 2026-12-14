@@ -17,7 +17,6 @@
 #include "src/gui/audio/eqsettings.h"
 #include "src/gui/audio/msebsettings.h"
 #include "src/gui/audio/peqpage.h"
-#include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/settings/artistexceptions.h"
 #include "src/gui/settings/lastfmsettings.h"
 #include "src/gui/library/medialist.h"
@@ -1212,20 +1211,82 @@ void musicsettings_set_mseb_enabled(bool enabled) {
 	refresh_active_chevrons();
 }
 
-// The rows whose chevron says whether what lies behind it is on. Every row
-// that can be switched off, not a selection of them: a green chevron on MSEB
-// and a grey one on an enabled fade is not a nuance, it is a lie.
-static lv_obj_t *eq_row, *peq_row, *mseb_row, *soundfield_row, *crossfeed_row, *fade_row, *balance_row, *vlimit_row;
+// The DSP hub. Everything that shapes the sound lives behind one row now:
+// the individual pages keep their own gear buttons for presets, but the way
+// in is not scattered through this page any more.
+static lv_obj_t *dsp_screen;
+static lv_obj_t *dsp_row;
+static lv_obj_t *dsp_eq_row, *dsp_peq_row, *dsp_mseb_row;
+static lv_obj_t *dsp_soundfield_row, *dsp_crossfeed_row, *dsp_balance_row;
+static lv_obj_t *mono_switch;
+
+static void mono_cb(lv_event_t *e) {
+	(void)e;
+	mono_set_enabled(lv_obj_has_state(mono_switch, LV_STATE_CHECKED));
+}
+
+static bool dsp_any_enabled(void) {
+	return eq_get_enabled() || peq_get_enabled() || mseb_get_enabled() || soundfield_get_enabled() ||
+		   crossfeed_get_enabled() || balance_get_enabled() || mono_get_enabled();
+}
+
+static void dsp_refresh_chevrons(void) {
+	settingsrow_chevron_active(dsp_eq_row, eq_get_enabled());
+	settingsrow_chevron_active(dsp_peq_row, peq_get_enabled());
+	settingsrow_chevron_active(dsp_mseb_row, mseb_get_enabled());
+	settingsrow_chevron_active(dsp_soundfield_row, soundfield_get_enabled());
+	settingsrow_chevron_active(dsp_crossfeed_row, crossfeed_get_enabled());
+	settingsrow_chevron_active(dsp_balance_row, balance_get_enabled());
+}
+
+static void dsp_loaded_cb(lv_event_t *e) {
+	(void)e;
+	if (mono_switch) {
+		if (mono_get_enabled()) {
+			lv_obj_add_state(mono_switch, LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(mono_switch, LV_STATE_CHECKED);
+		}
+	}
+	dsp_refresh_chevrons();
+}
+
+static void build_dsp_page(gui_config_t *cfg) {
+	dsp_screen = lv_obj_create(NULL);
+	lv_obj_t *container = settingsrow_page(dsp_screen, cfg, "DSP");
+	settingsrow_title_corner_slots(settingsrow_page_title(dsp_screen), cfg, 0);
+
+	dsp_eq_row = settingsrow_add(container, "equaliser", NULL, switch_screen_cb, eq_screen);
+	dsp_peq_row = settingsrow_add(container, "peq", NULL, switch_screen_cb, peqpage_screen());
+	dsp_mseb_row = settingsrow_add(container, "mseb", NULL, switch_screen_cb, mseb_screen);
+	dsp_soundfield_row = settingsrow_add(container, "musicsettings_soundfield", NULL, switch_screen_cb, soundfield_screen);
+	dsp_crossfeed_row = settingsrow_add(container, "musicsettings_crossfeed", NULL, switch_screen_cb, crossfeed_screen);
+	dsp_balance_row =
+		settingsrow_add(container, "musicsettings_channel_balance", NULL, switch_screen_cb, balance_screen);
+
+	settingsrow_toggle(container, "musicsettings_mono_audio", &mono_switch, mono_cb);
+	if (mono_get_enabled()) {
+		lv_obj_add_state(mono_switch, LV_STATE_CHECKED);
+	}
+
+	dsp_refresh_chevrons();
+	lv_obj_add_event_cb(dsp_screen, dsp_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_obj_add_event_cb(dsp_screen, dsp_loaded_cb, LV_EVENT_REFRESH, NULL);
+	switcher_attach_back_gesture(dsp_screen);
+}
+
+lv_obj_t *musicsettings_dsp_screen(void) { return dsp_screen; }
+
+// The rows on the Music page whose chevron says whether what lies behind them
+// is on. The individual effect rows have moved to the DSP page; this page only
+// has the hub, the fade and the volume limit.
+static lv_obj_t *fade_row, *vlimit_row;
 
 static void refresh_active_chevrons(void) {
-	settingsrow_chevron_active(eq_row, eq_get_enabled());
-	settingsrow_chevron_active(peq_row, peq_get_enabled());
-	settingsrow_chevron_active(mseb_row, mseb_get_enabled());
-	settingsrow_chevron_active(soundfield_row, soundfield_get_enabled());
-	settingsrow_chevron_active(crossfeed_row, crossfeed_get_enabled());
+	settingsrow_chevron_active(dsp_row, dsp_any_enabled());
 	settingsrow_chevron_active(fade_row, musicsettings_fade_enabled());
-	settingsrow_chevron_active(balance_row, balance_get_enabled());
 	settingsrow_chevron_active(vlimit_row, volume_limit_enabled());
+	dsp_refresh_chevrons();
 }
 
 static void screen_loaded_cb(lv_event_t *e) {
@@ -1578,12 +1639,6 @@ static lv_obj_t *track_artist_switch;
 static void track_artist_cb(lv_event_t *e) {
 	metadata_set_track_artist(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 	player_refresh_artist();
-}
-
-static lv_obj_t *coverflow_switch;
-
-static void coverflow_cb(lv_event_t *e) {
-	coverflow_set_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
 // ---------------------------------------------------------------------------
@@ -2319,16 +2374,6 @@ static void build_display_page(gui_config_t *cfg) {
 		lv_obj_add_state(go_to_current_switch, LV_STATE_CHECKED);
 	}
 
-	// The album carousel. Off by default: it is a second way into the records,
-	// not a replacement for the list, and the covers it draws are decoded at a
-	// size the lists never ask for -- so switching it on fills the thumbnail
-	// database with rather bigger pictures the first time it is flicked through.
-	settingsrow_toggle(container, "cover_flow", &coverflow_switch, coverflow_cb);
-	option_note(container, "cover_flow_note");
-	if (coverflow_enabled()) {
-		lv_obj_add_state(coverflow_switch, LV_STATE_CHECKED);
-	}
-
 	// How the now-playing page is arranged.
 	lv_obj_t *layout_pills = NULL;
 	settingsrow_pills(container, "musicsettings_player_layout", &layout_pills);
@@ -2376,12 +2421,6 @@ static void build_display_page(gui_config_t *cfg) {
 }
 
 static lv_obj_t *endless_shuffle_switch;
-static lv_obj_t *mono_switch;
-
-static void mono_cb(lv_event_t *e) {
-	(void)e;
-	mono_set_enabled(lv_obj_has_state(mono_switch, LV_STATE_CHECKED));
-}
 
 static void endless_shuffle_cb(lv_event_t *e) {
 	(void)e;
@@ -2447,12 +2486,6 @@ static void build_playback_page(gui_config_t *cfg) {
 	// a length as well as a switch.
 	build_fade_page(cfg);
 	fade_row = settingsrow_add(container, "fade", NULL, switch_screen_cb, fade_screen);
-
-	// Both channels as one, for a single earbud or one ear.
-	settingsrow_toggle(container, "musicsettings_mono_audio", &mono_switch, mono_cb);
-	if (mono_get_enabled()) {
-		lv_obj_add_state(mono_switch, LV_STATE_CHECKED);
-	}
 
 	// Which of the two shuffles "Play in random order" starts. The mode button
 	// on the player still reaches both by hand; this only decides what that one
@@ -2532,29 +2565,17 @@ void musicsettings_init(gui_config_t *cfg) {
 	lastfmsettings_init(cfg);
 	settingsrow_add(container, "lastfm", NULL, switch_screen_cb, lastfmsettings_screen());
 
+	// The sound pages still have to exist, but their rows are gone from here.
+	// One DSP row is the way in now; the six pages below it keep their own gear
+	// buttons for presets and their own back gestures.
 	build_eq_page(cfg);
-	eq_row = settingsrow_add(container, "equaliser", NULL, switch_screen_cb, eq_screen);
-
-	// PEQ right below: the same thing said more precisely, so whoever comes
-	// looking for the equaliser finds the slider one first and the parametric
-	// one next to it.
 	peqpage_init(cfg);
-	peq_row = settingsrow_add(container, "peq", NULL, switch_screen_cb, peqpage_screen());
-
 	build_mseb_page(cfg);
-	mseb_row = settingsrow_add(container, "mseb", NULL, switch_screen_cb, mseb_screen);
-
 	build_soundfield_page(cfg);
-	soundfield_row = settingsrow_add(container, "musicsettings_soundfield", NULL, switch_screen_cb, soundfield_screen);
-
-	// Crossfeed sits next to soundfield because they are relatives: one widens
-	// the stereo image, the other pulls it back inside the head. Anyone looking
-	// for one wants to see the other.
 	build_crossfeed_page(cfg);
-	crossfeed_row = settingsrow_add(container, "musicsettings_crossfeed", NULL, switch_screen_cb, crossfeed_screen);
-
 	build_balance_page(cfg);
-	balance_row = settingsrow_add(container, "musicsettings_channel_balance", NULL, switch_screen_cb, balance_screen);
+	build_dsp_page(cfg);
+	dsp_row = settingsrow_add(container, "DSP", NULL, switch_screen_cb, dsp_screen);
 
 	build_volume_limit_page(cfg);
 	vlimit_row = settingsrow_add(container, "musicsettings_volume_limit", NULL, switch_screen_cb, vlimit_screen);

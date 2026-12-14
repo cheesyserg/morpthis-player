@@ -25,7 +25,6 @@ lv_obj_t *devoptions_screen;
 
 static lv_obj_t *adb_switch;
 static lv_obj_t *adb_tcp_switch;
-static lv_obj_t *adb_tcp_name_label;
 static lv_obj_t *adb_tcp_value_label;
 static lv_obj_t *log_switch;
 static lv_obj_t *db_log_switch;
@@ -208,7 +207,21 @@ static void update_adb_tcp_row(void) {
 
 	char value[96];
 	adb_tcp_value(value, sizeof(value), available, listening);
-	show_line(adb_tcp_name_label, adb_tcp_value_label, !available || (on && value[0] != '\0'), value);
+
+	// The command sits under the toggle, not inside it: a row with the name
+	// pushed to the top and a second line squeezed beside the switch reads as
+	// part of the switch, and the address is the one thing on this page someone
+	// has to copy. Hidden while there is nothing to connect to.
+	bool show_value = !available || (on && value[0] != '\0');
+	if (!show_value) {
+		lv_obj_set_hidden(adb_tcp_value_label, true);
+		return;
+	}
+	const char *shown = lv_label_get_text(adb_tcp_value_label);
+	if (!shown || strcmp(shown, value) != 0) {
+		lv_label_set_text(adb_tcp_value_label, value);
+	}
+	lv_obj_set_hidden(adb_tcp_value_label, false);
 }
 
 static void update_log_row(void) {
@@ -318,12 +331,18 @@ void devoptions_init(gui_config_t *cfg) {
 
 	settingsrow_toggle(container, "devoptions_adb", &adb_switch, adb_toggled_cb);
 
-	// Under the USB one, because it is the same daemon reached another way: the
-	// line under the name is the command to type on the other machine, and it
-	// moves with the address for as long as the listener is up.
-	lv_obj_t *tcp_card = settingsrow_toggle(container, "devoptions_adb_wireless", &adb_tcp_switch, adb_tcp_toggled_cb);
-	adb_tcp_name_label = lv_obj_get_child(tcp_card, 0);
-	adb_tcp_value_label = add_path_label(tcp_card);
+	// Under the USB one, because it is the same daemon reached another way.
+	settingsrow_toggle(container, "devoptions_adb_wireless", &adb_tcp_switch, adb_tcp_toggled_cb);
+	// Below the toggle, as its own line: the connect command is information, not
+	// a subtitle of the switch. The row's name stays where every other toggle's
+	// name sits.
+	adb_tcp_value_label = lv_label_create(container);
+	lv_obj_set_width(adb_tcp_value_label, lv_pct(100));
+	lv_label_set_long_mode(adb_tcp_value_label, LV_LABEL_LONG_WRAP);
+	lv_obj_add_style(adb_tcp_value_label, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(adb_tcp_value_label, &font_ui_18, 0);
+	lv_label_set_text(adb_tcp_value_label, "");
+	lv_obj_set_hidden(adb_tcp_value_label, true);
 	add_note(container, "devoptions_adb_wireless_note");
 
 	lv_obj_t *log_card = settingsrow_toggle(container, "devoptions_log_to_microsd", &log_switch, log_toggled_cb);

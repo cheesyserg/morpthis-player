@@ -22,19 +22,12 @@
 // Browser rows use slots 0..9; the library index pages (medialist.c) use
 // 12..23 for the name lists and 24..35 for the track lists; the search page
 // takes 36..59 -- its twelve track hits and twelve album hits; the audiobook
-// list takes 60..71 for its twelve rows; one artist's records take 72..83; and the
-// album carousel takes 84..89 -- so the pools never trample each other's requests.
+// list takes 60..71 for its twelve rows; one artist's records take 72..83 -- so
+// the pools never trample each other's requests.
 #define COVERLOADER_SLOTS 90
 #define COVERLOADER_SEARCH_BASE 36
 #define COVERLOADER_SEARCH_COUNT 24
 #define COVERLOADER_AUDIOBOOKS_BASE 60
-
-// The album carousel's six places take 84..89 -- five that can be seen and one
-// that is always just off an edge, because the column scrolls through the
-// positions in between and not only from one record to the next. It asks for
-// bigger pictures than any list does -- 210 px against the lists' 72 -- but
-// never more than six at a time, and only while its page is the one on screen.
-#define COVERLOADER_COVERFLOW_BASE 84
 
 // Starts the worker. Safe to call more than once.
 void coverloader_start(void);

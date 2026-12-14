@@ -43,6 +43,7 @@ typedef struct {
 	lv_obj_t *button;
 	lv_obj_t *icon;
 	lv_obj_t *label;
+	lv_obj_t *grip;
 	int index; // position in the queue, or -1
 	bool has_thumb;
 	cover_image_t thumb;
@@ -53,6 +54,29 @@ static lv_obj_t *queue_body; // fixed-height canvas the pool rows sit on
 static lv_obj_t *queue_empty;
 static queue_row_t queue_rows[QUEUE_ROW_POOL];
 static int queue_total; // how many tracks the queue holds, from its first
+
+// Reordering state. A long press on the grip carries a row; the accent rule
+// shows where it would land. The queue has no edit mode: the handle is on every
+// row, and a short tap on it opens the same actions a long press on the row
+// does.
+static lv_obj_t *queue_drop_line;
+static int drag_from = -1;
+static int drag_to = -1;
+static bool drag_active;
+static bool drag_moved;
+static bool suppress_click; // the CLICKED LVGL sends after a long press
+static lv_point_t drag_origin;
+static int menu_index = -1;
+
+#define QUEUE_EDGE_PX bp_pick(40, 70)
+#define QUEUE_EDGE_STEP bp_pick(18, 26)
+
+static void queue_window_update(void);
+static void queue_refresh_in_place(void);
+static void queue_drop_line_hide(void);
+static void queue_drop_line_show(int before_index);
+static void queue_mark_drag(void);
+static void queue_open_menu(int index, lv_obj_t *anchor);
 
 static lv_obj_t *details_card;
 static lv_obj_t *details_scroll;
@@ -111,6 +135,351 @@ static void queue_row_paint_mark(queue_row_t *row) {
 		lv_obj_remove_local_style_prop(row->icon, LV_STYLE_IMAGE_RECOLOR, 0);
 	}
 	lv_obj_set_style_image_recolor_opa(row->icon, LV_OPA_COVER, 0);
+}
+
+// The row a grip belongs to. A pointer comparison, never arithmetic: the pool
+// rebinds rows as the list scrolls, so the grip stays with its widget.
+static queue_row_t *queue_row_for(lv_obj_t *grip) {
+	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
+		if (queue_rows[i].grip == grip) {
+			return &queue_rows[i];
+		}
+	}
+	return NULL;
+}
+
+// The slot the finger is over, in the queue's own coordinates.
+static int queue_index_under(lv_point_t point) {
+	if (queue_total <= 0) {
+		return 0;
+	}
+	lv_area_t body;
+	lv_obj_get_coords(queue_body, &body);
+	int inside = (int)(point.y - body.y1);
+	int index = inside / QUEUE_ROW_PITCH;
+	if (index < 0) {
+		index = 0;
+	}
+	if (index > queue_total - 1) {
+		index = queue_total - 1;
+	}
+	return index;
+}
+
+static void queue_drop_line_show(int before_index) {
+	if (!queue_drop_line) {
+		queue_drop_line = lv_obj_create(queue_body);
+		lv_obj_set_ignore_layout(queue_drop_line, true);
+		lv_obj_set_scrollable(queue_drop_line, false);
+		lv_obj_set_clickable(queue_drop_line, false);
+		lv_obj_set_style_border_width(queue_drop_line, 0, 0);
+		lv_obj_set_style_shadow_width(queue_drop_line, 0, 0);
+		lv_obj_set_style_pad_all(queue_drop_line, 0, 0);
+		lv_obj_add_style(queue_drop_line, &theme_style_accent_bg, 0);
+		lv_obj_set_style_radius(queue_drop_line, 2, 0);
+	}
+
+	int y = before_index * QUEUE_ROW_PITCH - QUEUE_ROW_GAP / 2 - 2;
+	if (y < 0) {
+		y = 0;
+	}
+	int limit = lv_obj_get_height(queue_body) - 4;
+	if (limit < 0) {
+		limit = 0;
+	}
+	if (y > limit) {
+		y = limit;
+	}
+	lv_obj_set_size(queue_drop_line, lv_obj_get_width(queue_body), 4);
+	lv_obj_set_pos(queue_drop_line, 0, y);
+	lv_obj_set_hidden(queue_drop_line, false);
+	lv_obj_move_foreground(queue_drop_line);
+}
+
+static void queue_drop_line_hide(void) {
+	if (queue_drop_line) {
+		lv_obj_set_hidden(queue_drop_line, true);
+	}
+}
+
+// The row being carried gets an accent frame; every other row's frame is
+// cleared. Runs over the pool because the row for an index moves while the
+// list scrolls under the finger.
+static void queue_mark_drag(void) {
+	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
+		bool carried = drag_from >= 0 && queue_rows[i].index == drag_from;
+		lv_obj_set_style_border_width(queue_rows[i].button, carried ? 2 : 0, 0);
+		if (carried) {
+			lv_obj_set_style_border_color(queue_rows[i].button, theme()->accent, 0);
+			lv_obj_set_style_border_opa(queue_rows[i].button, LV_OPA_COVER, 0);
+		}
+	}
+}
+
+// Refresh the rows and leave the scroll where it is. A move or a removal should
+// not throw the list back to the playing track; queue_rebuild() is the one that
+// deliberately scrolls there.
+static void queue_refresh_in_place(void) {
+	queue_total = playlist_count();
+	if (queue_total < 0) {
+		queue_total = 0;
+	}
+
+	lv_obj_set_height(queue_body, queue_total ? queue_total * QUEUE_ROW_PITCH : QUEUE_ROW_PITCH);
+	lv_obj_update_layout(queue_list);
+
+	int limit = queue_total * QUEUE_ROW_PITCH - lv_obj_get_height(queue_list);
+	if (limit < 0) {
+		limit = 0;
+	}
+	if (lv_obj_get_scroll_y(queue_list) > limit) {
+		lv_obj_scroll_to_y(queue_list, limit, LV_ANIM_OFF);
+	}
+
+	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
+		queue_rows[i].index = -2; // force every row to rebind
+	}
+	queue_window_update();
+	lv_obj_set_hidden(queue_empty, queue_total != 0);
+}
+
+static void queue_move_top_action(void *user) {
+	(void)user;
+	int count = playlist_count();
+	if (menu_index < 0 || menu_index >= count) {
+		return;
+	}
+	if (playlist_move(menu_index, 0)) {
+		device_state_queue_changed();
+		queue_refresh_in_place();
+	}
+}
+
+static void queue_move_end_action(void *user) {
+	(void)user;
+	int count = playlist_count();
+	if (menu_index < 0 || menu_index >= count) {
+		return;
+	}
+	if (playlist_move(menu_index, count - 1)) {
+		device_state_queue_changed();
+		queue_refresh_in_place();
+	}
+}
+
+static void queue_remove_action(void *user) {
+	(void)user;
+	if (playlist_remove(menu_index)) {
+		device_state_queue_changed();
+		queue_refresh_in_place();
+	}
+}
+
+static void queue_open_menu(int index, lv_obj_t *anchor) {
+	if (index < 0 || index >= queue_total) {
+		return;
+	}
+	menu_index = index;
+
+	popover_item_t items[3];
+	int n = 0;
+	if (index > 0) {
+		items[n++] = (popover_item_t){"move_to_top", queue_move_top_action, NULL};
+	}
+	if (index < queue_total - 1) {
+		items[n++] = (popover_item_t){"move_to_end", queue_move_end_action, NULL};
+	}
+	// The playing track has no row to jump back to once it is gone; the queue
+	// page omits the action rather than leaving playback pointing at a gap.
+	if (index != playlist_current_index()) {
+		items[n++] = (popover_item_t){"remove", queue_remove_action, NULL};
+	}
+	if (n > 0) {
+		popover_show(anchor, items, n);
+	}
+}
+
+static void queue_row_long_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+	lv_obj_t *button = lv_event_get_current_target(e);
+	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
+		if (queue_rows[i].button == button && queue_rows[i].index >= 0) {
+			// The lift that ends this press would arrive as CLICKED and start
+			// the track; the menu is the answer to the press instead.
+			lv_indev_t *indev = lv_indev_active();
+			if (indev) {
+				lv_indev_wait_release(indev);
+			}
+			queue_open_menu(queue_rows[i].index, button);
+			return;
+		}
+	}
+}
+
+// The grip: a short tap opens the row menu; a hold starts a drag. A hold that
+// does not move is the same menu, opened on release. CLICKED arrives after a
+// long press in LVGL, so the release marks it to be swallowed.
+static void queue_grip_cb(lv_event_t *e) {
+	lv_obj_t *grip = lv_event_get_current_target(e);
+	lv_event_code_t code = lv_event_get_code(e);
+	lv_event_stop_bubbling(e);
+
+	queue_row_t *row = queue_row_for(grip);
+	if (!row) {
+		return;
+	}
+
+	if (code == LV_EVENT_PRESSED) {
+		suppress_click = false;
+		drag_active = false;
+		drag_moved = false;
+		if (row->index < 0 || queue_total < 2) {
+			return;
+		}
+		lv_indev_t *indev = lv_indev_active();
+		if (indev) {
+			lv_indev_get_point(indev, &drag_origin);
+		}
+		return;
+	}
+
+	if (code == LV_EVENT_LONG_PRESSED) {
+		if (row->index < 0 || queue_total < 2) {
+			return;
+		}
+		drag_from = row->index;
+		drag_to = row->index;
+		drag_active = true;
+		drag_moved = false;
+		lv_indev_t *indev = lv_indev_active();
+		if (indev) {
+			lv_indev_get_point(indev, &drag_origin);
+		}
+		queue_mark_drag();
+		queue_drop_line_show(drag_to);
+		return;
+	}
+
+	if (code == LV_EVENT_PRESSING) {
+		if (!drag_active) {
+			return;
+		}
+		lv_indev_t *indev = lv_indev_active();
+		if (!indev) {
+			return;
+		}
+		lv_point_t point;
+		lv_indev_get_point(indev, &point);
+
+		int dx = point.x - drag_origin.x;
+		int dy = point.y - drag_origin.y;
+		if (dx > 8 || dx < -8 || dy > 8 || dy < -8) {
+			drag_moved = true;
+		}
+
+		// The list follows the finger at either end, so an entry can be carried
+		// past the screenful it started on.
+		lv_area_t view;
+		lv_obj_get_coords(queue_list, &view);
+		int step = 0;
+		if (point.y < view.y1 + QUEUE_EDGE_PX) {
+			step = -QUEUE_EDGE_STEP;
+		} else if (point.y > view.y2 - QUEUE_EDGE_PX) {
+			step = QUEUE_EDGE_STEP;
+		}
+		if (step != 0) {
+			int scroll = lv_obj_get_scroll_y(queue_list);
+			int limit = queue_total * QUEUE_ROW_PITCH - lv_obj_get_height(queue_list);
+			if (limit < 0) {
+				limit = 0;
+			}
+			int wanted = scroll + step;
+			if (wanted < 0) {
+				wanted = 0;
+			}
+			if (wanted > limit) {
+				wanted = limit;
+			}
+			if (wanted != scroll) {
+				lv_obj_scroll_to_y(queue_list, wanted, LV_ANIM_OFF);
+				queue_window_update();
+				queue_mark_drag();
+			}
+		}
+
+		drag_to = queue_index_under(point);
+		queue_drop_line_show(drag_to > drag_from ? drag_to + 1 : drag_to);
+		return;
+	}
+
+	if (code == LV_EVENT_RELEASED) {
+		if (!drag_active) {
+			return;
+		}
+		int from = drag_from;
+		int to = drag_to;
+		bool moved = drag_moved && from >= 0 && to >= 0 && from != to;
+		drag_active = false;
+		queue_drop_line_hide();
+		drag_from = -1;
+		drag_to = -1;
+		queue_mark_drag();
+
+		if (moved) {
+			if (playlist_move(from, to)) {
+				device_state_queue_changed();
+				queue_refresh_in_place();
+			}
+		} else {
+			lv_obj_t *anchor = grip;
+			for (int i = 0; i < QUEUE_ROW_POOL; i++) {
+				if (queue_rows[i].index == from) {
+					anchor = queue_rows[i].button;
+					break;
+				}
+			}
+			queue_open_menu(from, anchor);
+		}
+		suppress_click = true;
+		return;
+	}
+
+	if (code == LV_EVENT_CLICKED) {
+		if (suppress_click) {
+			suppress_click = false;
+			return;
+		}
+		if (row->index >= 0) {
+			queue_open_menu(row->index, row->button);
+		}
+		return;
+	}
+
+	if (code == LV_EVENT_PRESS_LOST) {
+		drag_active = false;
+		drag_from = -1;
+		drag_to = -1;
+		suppress_click = false;
+		queue_drop_line_hide();
+		queue_mark_drag();
+	}
+}
+
+// The three-line handle follows the theme's secondary ink. The bars are plain
+// objects, so a theme change has to repaint them by hand.
+static void queue_theme_refresh(void) {
+	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
+		lv_obj_t *grip = queue_rows[i].grip;
+		if (!grip) {
+			continue;
+		}
+		uint32_t children = lv_obj_get_child_count(grip);
+		for (uint32_t c = 0; c < children; c++) {
+			lv_obj_set_style_bg_color(lv_obj_get_child(grip, c), theme()->text_secondary, 0);
+		}
+	}
 }
 
 // The track changed under the page: repaint the marks and nothing else. Called
@@ -204,16 +573,7 @@ static void queue_scroll_cb(lv_event_t *e) {
 static void queue_rebuild(void) {
 	// The whole queue, from its first track: the ones already played are part
 	// of it and are how the album being listened to can be seen at all.
-	queue_total = playlist_count();
-	if (queue_total < 0) {
-		queue_total = 0;
-	}
-
-	lv_obj_set_height(queue_body, queue_total ? queue_total * QUEUE_ROW_PITCH : QUEUE_ROW_PITCH);
-	// The scroll below is clamped to the scrollable range, and that range comes
-	// from the height just set. Without the layout being brought up to date
-	// first the clamp uses the old height and the page opens at the top.
-	lv_obj_update_layout(queue_list);
+	queue_refresh_in_place();
 
 	// Opened on the playing track rather than at the top: with the whole queue
 	// listed, the top is wherever the queue began, which may be an hour ago.
@@ -222,17 +582,7 @@ static void queue_rebuild(void) {
 	int current = playlist_current_index();
 	int32_t at = current > 0 ? (int32_t)(current - 1) * QUEUE_ROW_PITCH : 0;
 	lv_obj_scroll_to_y(queue_list, at, LV_ANIM_OFF);
-
-	for (int i = 0; i < QUEUE_ROW_POOL; i++) {
-		queue_rows[i].index = -2; // force every row to rebind
-	}
 	queue_window_update();
-
-	if (queue_total == 0) {
-		lv_obj_set_hidden(queue_empty, false);
-	} else {
-		lv_obj_set_hidden(queue_empty, true);
-	}
 }
 
 static void queue_loaded_cb(lv_event_t *e) {
@@ -307,9 +657,45 @@ static void build_queue_page(gui_config_t *cfg) {
 		lv_obj_add_style(row->label, &theme_style_text, 0);
 		lv_obj_set_style_text_font(row->label, &font_ui_24, 0);
 
+		// The drag handle: three short bars, the shape the gesture needs and
+		// nothing more. It is its own clickable child so a tap or a hold on it
+		// does not start the track; the row itself also takes a long press for
+		// the same menu.
+		row->grip = lv_obj_create(row->button);
+		lv_obj_set_size(row->grip, bp_pick(28, 40), QUEUE_ROW_HEIGHT - 2 * bp_pick(4, 6));
+		lv_obj_set_style_bg_opa(row->grip, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_border_width(row->grip, 0, 0);
+		lv_obj_set_style_pad_all(row->grip, 0, 0);
+		lv_obj_set_style_radius(row->grip, 0, 0);
+		lv_obj_set_scrollable(row->grip, false);
+		lv_obj_set_scroll_chain_ver(row->grip, false);
+		lv_obj_set_scroll_chain_hor(row->grip, false);
+		lv_obj_set_clickable(row->grip, true);
+		lv_obj_set_event_bubble(row->grip, false);
+		lv_obj_set_ext_click_area(row->grip, 4);
+		for (int b = 0; b < 3; b++) {
+			lv_obj_t *line = lv_obj_create(row->grip);
+			lv_obj_remove_style_all(line);
+			lv_obj_set_size(line, bp_pick(14, 20), bp_pick(2, 3));
+			lv_obj_set_style_bg_color(line, theme()->text_secondary, 0);
+			lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+			lv_obj_set_style_radius(line, LV_RADIUS_CIRCLE, 0);
+			lv_obj_align(line, LV_ALIGN_CENTER, 0, (b - 1) * bp_pick(5, 7));
+			lv_obj_set_clickable(line, false);
+		}
+		lv_obj_add_event_cb(row->grip, queue_grip_cb, LV_EVENT_PRESSED, NULL);
+		lv_obj_add_event_cb(row->grip, queue_grip_cb, LV_EVENT_LONG_PRESSED, NULL);
+		lv_obj_add_event_cb(row->grip, queue_grip_cb, LV_EVENT_PRESSING, NULL);
+		lv_obj_add_event_cb(row->grip, queue_grip_cb, LV_EVENT_RELEASED, NULL);
+		lv_obj_add_event_cb(row->grip, queue_grip_cb, LV_EVENT_PRESS_LOST, NULL);
+		lv_obj_add_event_cb(row->grip, queue_grip_cb, LV_EVENT_CLICKED, NULL);
+		lv_obj_add_event_cb(row->button, queue_row_long_cb, LV_EVENT_LONG_PRESSED, NULL);
+
 		row->index = -1;
 		row->has_thumb = false;
 	}
+
+	theme_register_refresh(queue_theme_refresh);
 
 	// No player-sheet swipe on the queue: it kept sliding the player over the
 	// list being read. The swipe-back drag still works from here.

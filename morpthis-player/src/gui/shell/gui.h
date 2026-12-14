@@ -38,7 +38,6 @@ void gui_init(gui_config_t *cfg);
 // ---------------------------------------------------------------------------
 #define GUI_COVER_PLAYER 0x1u
 #define GUI_COVER_SCREENSAVER 0x2u
-#define GUI_COVER_COVERFLOW 0x4u
 
 void gui_cover_screen(unsigned reason, bool cover);
 

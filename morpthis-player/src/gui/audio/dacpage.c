@@ -305,6 +305,17 @@ static void eq_cb(lv_event_t *e) {
 	refresh_controls();
 }
 
+// A hold on the EQ value is the way out to the whole DSP hub: the three-value
+// card is for the settings worth having one tap away, not the only ones.
+static void dsp_long_press_cb(lv_event_t *e) {
+	(void)e;
+	lv_indev_t *indev = lv_indev_active();
+	if (indev) {
+		lv_indev_wait_release(indev);
+	}
+	switch_screen(musicsettings_dsp_screen());
+}
+
 // Line out moves the level to full scale the instant it is switched on, and
 // there may be headphones in the socket. The same question the quick panel asks
 // (it drives the same setting), and the same answer.
@@ -697,6 +708,7 @@ void dacpage_init(gui_config_t *cfg) {
 	lv_obj_t *values = plain_row(card, compact ? 4 : 8);
 	lv_obj_set_flex_align(values, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	value_button(values, value_h, compact, eq_cb, &eq_pill);
+	lv_obj_add_event_cb(eq_pill.button, dsp_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 	value_button(values, value_h, compact, output_cb, &out_pill);
 	value_button(values, value_h, compact, gain_cb, &gain_pill);
 

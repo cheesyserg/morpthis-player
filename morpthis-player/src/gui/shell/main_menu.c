@@ -10,7 +10,6 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/browser.h"
 #include "src/gui/library/music.h"
-#include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/gridpage.h"
 #include "src/gui/shell/gui.h"
@@ -410,9 +409,6 @@ void main_menu_init(gui_config_t *cfg) {
 	menu_grid = gridpage_build(main_menu_screen, cfg, entries, (int)(sizeof(entries) / sizeof(entries[0])), 2, 3, false);
 	// Music takes the whole first row, above the four square tiles.
 	gridpage_set_wide_first(menu_grid, true);
-	// Cover Flow is a main-menu destination: pull up from the bottom edge,
-	// just as the music grid used to, without entering Music first.
-	coverflow_attach_edge(menu_grid, cfg);
 
 	// Morpthis's compact home chrome: the header, note and live mini-player
 	// are ordinary LVGL objects, and remain hidden in the unchanged Dark/Light
@@ -462,9 +458,6 @@ void main_menu_init(gui_config_t *cfg) {
 	lv_obj_set_flex_align(mini_player, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_add_event_cb(mini_player, switch_screen_cb, LV_EVENT_CLICKED, player_screen);
 	lv_obj_set_event_bubble(mini_player, true);
-	// The compact Morpthis home menu reserves the bottom band for this footer,
-	// so make the same upward pull available here as it is over the card grid.
-	coverflow_attach_edge(mini_player, cfg);
 
 	mini_player_halo = lv_image_create(mini_player);
 	lv_image_set_src(mini_player_halo, &icon_music2);

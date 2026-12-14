@@ -28,6 +28,10 @@
 - **MSEB** - HiBy's MageSound tuning, matched to the stock player: 10
   characteristics driven by 13 filters, with the slider travel selectable
   between 20, 40 and 100.
+- **DSP hub** - Settings → Music → DSP puts the graphic EQ, parametric EQ,
+  MSEB, soundfield, crossfeed, channel balance and mono in one place. The
+  quick-panel EQ, PEQ and MSEB buttons open it on a long press, as does a hold
+  on the EQ value on the USB DAC screen.
 - **Soundfield** - mid/side width from mono to twice natural, starting at 1.50
   for an audible widening when switched on (1.00 is neutral).
 - **Channel balance** - ±20 dB in half-decibel steps.
@@ -69,8 +73,10 @@
 - **Poster layout** - the sleeve scaled to the edges of the screen without the crop Immersive takes: the whole picture from side to side at the width of the panel, held at the top with square corners and nothing stretched, and the deck below it on its own opaque ground rather than over the artwork - as much of the sleeve as the deck leaves room for, at the largest size the screen allows. Anything holding artwork gets one, and without a picture the empty sleeve stands edge to edge in the cover's colour with the controls in the theme's ink; the favourite marker is a heart on this deck, kept a step smaller than the star it stands in for; and the foot of the sleeve fades into the deck over its last pixels instead of meeting the controls at a line.
 - **Player layout** - Standard, Waveform, Alternative, Immersive or Poster, in Settings → Music → Display options; the choice is remembered across restarts.
 - **Tint controls from album art** - optional, off by default, in the same Display options: the play/pause button and the played part of the progress bar take the main colour of the playing track's artwork, in every layout, while previous and next keep their colour. The colour is the one already worked out from the decoded artwork, so nothing extra is decoded and playback is untouched; a track with no artwork keeps the theme's colours.
-- **Cover Flow** - an album carousel, swiped up from the bottom of the Music page.
-- **Queue**, **Details** and, while an audiobook is loaded, **Chapters**.
+- **Queue**, **Details** and, while an audiobook is loaded, **Chapters**. The
+  queue rows carry a three-line handle: hold and drag to reorder, or tap it for
+  Move to top, Move to end and Remove. A long press on the row opens the same
+  actions. The playing row can be moved but not removed.
 
 ## Streaming apps
 

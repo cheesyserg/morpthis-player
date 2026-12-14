@@ -19,7 +19,6 @@
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/library/pictureview.h"
 #include "src/gui/library/textview.h"
-#include "src/gui/nowplaying/coverflow.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
@@ -38,7 +37,7 @@ lv_obj_t *filespage_screen;
 // began on, so a tap handler has to ignore a click that closed a drag. Same
 // guard the browser, the media lists and the grid pages use.
 static bool gesture_not_tap(void) {
-	return player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active();
+	return player_sheet_drag_active() || switcher_back_drag_active();
 }
 
 // How deep the page will follow a path, and how many entries it will list from

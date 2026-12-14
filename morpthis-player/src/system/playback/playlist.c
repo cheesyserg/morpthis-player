@@ -921,6 +921,154 @@ bool playlist_set_current(int index) {
 	return true;
 }
 
+// Move one slot of the playback order. The entries themselves do not move, so
+// this works for a folder queue, a custom list and a library handle alike --
+// the order array is already the layer shuffle uses. The playing entry follows
+// its slot, and the "add to queue" chain is broken because it was anchored to a
+// position in this order.
+bool playlist_move(int from, int to) {
+	if (!order || entry_count < 2) {
+		return false;
+	}
+	int count = (int)entry_count;
+	if (from < 0 || from >= count || to < 0) {
+		return false;
+	}
+	if (to >= count) {
+		to = count - 1;
+	}
+	if (from == to) {
+		return true;
+	}
+
+	size_t playing_entry = order[pos];
+	size_t moved = order[from];
+	if (from < to) {
+		memmove(&order[from], &order[from + 1], (size_t)(to - from) * sizeof(*order));
+	} else {
+		memmove(&order[to + 1], &order[to], (size_t)(from - to) * sizeof(*order));
+	}
+	order[to] = moved;
+
+	for (size_t i = 0; i < entry_count; i++) {
+		if (order[i] == playing_entry) {
+			pos = i;
+			break;
+		}
+	}
+
+	chain_valid = false;
+	revision++;
+	return true;
+}
+
+// Write the queue out as paths and load them in exactly this order, without a
+// shuffle deal. Used by removal on a library-backed queue, where the entry
+// lives in the handle and cannot be dropped from it.
+static bool load_paths_verbatim(char *const *list, int count, int start_index) {
+	playlist_clear();
+
+	for (int i = 0; i < count; i++) {
+		if (list[i] && list[i][0]) {
+			push_path(list[i]);
+		}
+	}
+
+	custom_queue = true;
+	size_t start = (start_index >= 0 && (size_t)start_index < entry_count) ? (size_t)start_index : 0;
+	order_identity(start);
+	return true;
+}
+
+#define PLAYLIST_REMOVE_MATERIALISE_MAX 4000
+
+bool playlist_remove(int index) {
+	if (!order || entry_count == 0) {
+		return false;
+	}
+	if (index < 0 || (size_t)index >= entry_count || (size_t)index == pos) {
+		return false; // the playing row is not removable; the queue page omits it
+	}
+
+	if (!source_ix) {
+		// A list of paths: remove the entry, remap every order slot above it,
+		// and drop its slot from the playback order.
+		size_t entry = order[index];
+		if (entry >= entry_count || !paths) {
+			return false;
+		}
+		free(paths[entry]);
+		memmove(&paths[entry], &paths[entry + 1], (entry_count - entry - 1) * sizeof(*paths));
+		for (size_t s = 0; s < entry_count; s++) {
+			if (order[s] > entry) {
+				order[s]--;
+			}
+		}
+		memmove(&order[index], &order[index + 1], (entry_count - (size_t)index - 1) * sizeof(*order));
+		entry_count--;
+		if ((size_t)index < pos) {
+			pos--;
+		}
+		path_cache_clear();
+		chain_valid = false;
+		revision++;
+		return true;
+	}
+
+	// The queue is a library handle. Its rows cannot be removed there, so the
+	// remaining paths are written out and loaded as an ordinary custom queue.
+	// That is the same walk queue_save_now() already does when it saves one.
+	if (entry_count > PLAYLIST_REMOVE_MATERIALISE_MAX) {
+		return false;
+	}
+
+	int count = (int)entry_count;
+	char **list = calloc((size_t)count, sizeof(*list));
+	if (!list) {
+		return false;
+	}
+	bool ok = true;
+	for (int i = 0; i < count; i++) {
+		char path[512];
+		if (!playlist_path_at(i, path, sizeof(path))) {
+			ok = false;
+			break;
+		}
+		list[i] = strdup(path);
+		if (!list[i]) {
+			ok = false;
+			break;
+		}
+	}
+	if (!ok) {
+		for (int i = 0; i < count; i++) {
+			free(list[i]);
+		}
+		free(list);
+		return false;
+	}
+
+	free(list[index]);
+	memmove(&list[index], &list[index + 1], (size_t)(count - index - 1) * sizeof(*list));
+	count--;
+
+	int new_pos = index < (int)pos ? (int)pos - 1 : (int)pos;
+	char album[256];
+	snprintf(album, sizeof(album), "%s", playlist_album());
+	bool was_ordered = ordered_queue;
+
+	load_paths_verbatim(list, count, new_pos);
+	ordered_queue = was_ordered;
+	playlist_set_album(album);
+
+	for (int i = 0; i < count; i++) {
+		free(list[i]);
+	}
+	free(list);
+	chain_valid = false;
+	return true;
+}
+
 bool playlist_current_path(char *out, size_t out_size) {
 	refresh_stale_source();
 	if (entry_count == 0 || !out || !order)
