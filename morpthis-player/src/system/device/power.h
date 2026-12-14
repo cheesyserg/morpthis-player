@@ -10,12 +10,17 @@
 //
 //   - Short-pressing the power button toggles the screen off/on. Music keeps
 //     playing while the screen is off. A plain screen-off only puts the
-//     backlight out and leaves the panel powered, so the wake is the backlight
-//     coming back over the frame already on the glass; the panel itself is
-//     powered down when the device enters standby, or once the standby wait
-//     has passed while the sleep is blocked (music playing above all).
+//     backlight out and leaves the panel powered, so a wake within the first
+//     seconds is the backlight coming back over the frame already on the glass.
+//     Five seconds after the screen goes dark the panel itself is powered down
+//     -- PANEL_OFF_AFTER_DARK_MS in power.c -- whatever else the device is
+//     doing (music playing, standby switched off), and a wake from there runs
+//     the panel's own reset and init. That deadline is its own and has nothing
+//     to do with the standby wait below.
 //   - After screen_off_timeout_ms with no user input the screen turns off on
-//     its own (even while music is playing).
+//     its own (even while music is playing). This is unconditional: it happens
+//     on every page, and nothing a page or an app asks for can veto it any
+//     more (see the holds further down).
 //   - Suspend-to-RAM. The stock standby executes `mem` 60 s after the screen
 //     goes dark, but only after a real, awaited STOP of the audio pipeline
 //     (command 0x203, wait for state 2, then `echo mem`). That sequence is
@@ -66,8 +71,10 @@ void power_init(const power_config_t *cfg, lv_display_t *disp);
 // panel needs a display-specific kick: `begin` restores the video mode and
 // re-arms scan-out, `end` closes it off. Both are no-ops on the host build.
 //
-// `begin` brackets the repaint of a wake from a blanked panel. An ordinary
-// screen-off leaves the panel powered, so its wake never calls this. See
+// `begin` brackets the repaint of a wake from a blanked panel. A dark spell
+// shorter than the five seconds the panel stays powered wakes over the frame
+// already on the glass and never calls this; one that outlasted them -- with or
+// without a sleep in it -- wakes a panel that was reset and must. See
 // power_panel_is_blanked().
 void display_wake_begin(lv_display_t *disp);
 void display_wake_end(lv_display_t *disp);
@@ -115,21 +122,22 @@ void power_toggle_screen(void);
 bool power_screen_is_on(void);
 
 // Whether the panel itself is blanked, which is not the same question as
-// whether the screen is on: an ordinary screen-off leaves the panel powered
-// (false) and a wake from it needs no reset or init. A dark spell that went
-// through standby has blanked the panel (true), and its wake unblanks it in the
-// middle of its own sequence, before the repaint that pushes the new frame. The
-// display uses this to skip what cannot succeed while the panel is dark -- see
+// whether the screen is on: the screen goes dark first and the panel is left
+// powered for five seconds (false), so a wake inside that window needs no reset
+// or init. After those five seconds -- and for any dark spell that went through
+// standby -- the panel is blanked (true), and its wake unblanks it in the middle
+// of its own sequence, before the repaint that pushes the new frame. The display
+// uses this to skip what cannot succeed while the panel is dark -- see
 // display_wake_begin(). False when the platform has no blank control, because
 // then the panel is never blanked at all.
 bool power_panel_is_blanked(void);
 
 // Powers the panel and its touch controller down now. The screen-off gesture
-// deliberately does not do this: it leaves them up so the next wake is
-// immediate. For the moments with no such wake ahead -- entering standby, a
-// dark screen that has outlasted the standby wait, and the exits that end in a
-// reboot or a power-off. Idempotent; a no-op where the platform has no blank
-// control.
+// deliberately does not do this: it leaves them up so a wake within the first
+// seconds is immediate. For the moments with no such wake ahead -- five seconds
+// into a dark spell, which the idle timer handles on its own, entering standby,
+// and the exits that end in a reboot or a power-off. Idempotent; a no-op where
+// the platform has no blank control.
 void power_panel_off(void);
 
 // --- Activity notifications (thread-safe; call from any thread) ---
@@ -200,20 +208,33 @@ long power_get_brightness(void);	   // current on-level
 long power_get_max_brightness(void);   // panel maximum (100 if unknown)
 long power_get_min_brightness(void);   // raw units for POWER_BRIGHTNESS_MIN_PERCENT, at least 1
 
-// While held, the idle timer never blanks the screen. Used by anything the
-// user is expected to look at and think about before touching again -- the
-// date picker being the obvious one.
+// --- Screen holds (kept for source compatibility; they no longer hold) ---
+//
+// These used to stop the idle timer from blanking the screen. They do not any
+// more: the screen blanks after screen_off_timeout_ms on every page, whatever
+// any of them says (see power_timer_cb in power.c). A hold a page never
+// released -- the first-boot welcome screen took one and never gave it back --
+// no longer disables blanking everywhere, and an app's hold no longer keeps the
+// panel lit. They are kept so existing callers still compile, and for one thing
+// only: the release resets the idle clock, so a page that was covered by a long
+// job gets its full timeout from the moment the job ended rather than blanking
+// the instant it reports that it finished. Holding is a no-op, and so is
+// repeating a value the function already has.
+
+// Used by anything the user is expected to look at and think about before
+// touching again -- the date picker, a card scan, a firmware update. Does not
+// keep the screen lit.
 void power_hold_screen_on(bool hold);
 
-// The same, held by what is on the screen rather than by a job: the lyrics in
-// the player, for as long as they are on show. A flag of its own, so that one
-// of the two letting go does not release the other.
+// The view variant: the lyrics in the player, for as long as they are on show.
+// Does not keep the screen lit -- lyrics left up on a playing track stop being a
+// reason to light a room nobody is looking at.
 void power_hold_screen_for_view(bool hold);
 
-// An app's SCREEN hold. A flag of its own again, because a player page closing
-// must not release an app's hold and an app stopping must not release the power
-// menu's. Safe from any thread: the flag is locked, and a release posts the
-// idle-clock reset to the GUI thread rather than touching LVGL from a worker.
+// An app's SCREEN hold (the SDK's MORPTHIS_POWER_SCREEN). Safe from any thread:
+// the little state that is left is locked, and the release posts the idle-clock
+// reset to the GUI thread rather than touching LVGL from a worker. Does not keep
+// the screen lit.
 void power_hold_screen_for_app(bool hold);
 
 // Stops charging once the battery reaches `percent` (80..100; 100 means no

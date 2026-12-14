@@ -3483,14 +3483,17 @@ int main(int argc, char **argv) {
 #endif
 		.brightness = -1, // adopt the panel's current level as the on-brightness
 		.screen_off_enabled = false,
-		// Off unless asked for in Settings. A dark screen ignores touch: a
-		// single tap does nothing and only the power key -- or the double-tap
-		// gesture, where it is enabled -- brings it back. A timer that traps
-		// the user like that is not something to have on by default.
-		.screen_off_timeout_ms = 60000,
+		// Five seconds: the floor, and the default, that the Screen page
+		// offers. A dark screen ignores touch -- a single tap does nothing and
+		// only the power key -- or the double-tap gesture, where it is enabled
+		// -- brings it back, so the wait is kept short enough to be noticed
+		// straight away rather than a minute of nothing. Replaced just below by
+		// whatever was chosen in Settings.
+		.screen_off_timeout_ms = 5000,
 	};
-	// Whatever was chosen in Settings last time.
-	power_cfg.screen_off_timeout_ms = (uint32_t)config_get_int("power", "screen_off_seconds", 0) * 1000;
+	// Whatever was chosen in Settings last time; five seconds, the Screen
+	// page's default, for a player that has never saved a choice.
+	power_cfg.screen_off_timeout_ms = (uint32_t)config_get_int("power", "screen_off_seconds", 5) * 1000;
 	power_cfg.screen_off_enabled = (power_cfg.screen_off_timeout_ms > 0);
 	// The brightness picked in Settings > Screen; -1 (not set yet) keeps
 	// the adopt-the-panel's-level behaviour above.

@@ -58,6 +58,13 @@
 // feels responsive; the work done per tick is trivial.
 #define POWER_TICK_MS 250
 
+// How long the panel is left powered -- backlight at zero, glass still scanning
+// the frame it was left with -- after the screen goes dark, before it is blanked
+// for real (see panel_off_if_dark_too_long). Deliberately unrelated to the
+// standby wait: a player with music going, or with standby switched off, never
+// suspends, and its panel must still be powered down.
+#define PANEL_OFF_AFTER_DARK_MS 5000
+
 // How long ago a marker was stamped, from the tick the caller is working with.
 //
 // A mark can be a fraction ahead of `now`: the tick reads lv_tick_get() once at
@@ -72,9 +79,10 @@ static uint32_t since(uint32_t mark, uint32_t now) {
 }
 
 // The lowest level the fades step through. The screen-off path goes one step
-// further to a true zero through backlight_hold(): the panel is left powered
-// while the screen is dark (see power_screen_off), and zero is what makes that
-// invisible. The dimmest level the UI *offers* is
+// further to a true zero through backlight_hold(): the panel is left powered for
+// the first seconds of a dark spell (see power_screen_off and
+// panel_off_if_dark_too_long), and zero is what makes that invisible. The
+// dimmest level the UI *offers* is
 // POWER_BRIGHTNESS_MIN_PERCENT (power.h), which is higher; this floor is still
 // what the screen-off fade ends at.
 #define BRIGHTNESS_MIN 1
@@ -190,9 +198,11 @@ static uint32_t g_screen_off_at; // lv_tick when the panel last went dark
 // Whether the panel is blanked, which is not the same question as whether the
 // screen is on. A screen-off only puts the backlight out and leaves the panel
 // powered and scanning, so that a wake is the backlight returning over a frame
-// the panel is already showing. The panel is blanked when the device goes to
-// standby, and the following wake then runs the full reset/init sequence. Kept
-// by screen_power(), read by the display through power_panel_is_blanked().
+// the panel is already showing -- but only for PANEL_OFF_AFTER_DARK_MS. The
+// panel is blanked five seconds into the dark spell (see
+// panel_off_if_dark_too_long) or when the device goes to standby, whichever
+// comes first, and the following wake then runs the full reset/init sequence.
+// Kept by screen_power(), read by the display through power_panel_is_blanked().
 static bool g_panel_blanked;
 
 // The standby countdown: the idle wait before a suspend attempt. It restarts at
@@ -465,24 +475,6 @@ static uint32_t input_idle_ms(uint32_t now) {
 	pthread_mutex_unlock(&g_lock);
 
 	return touch_idle < btn_idle ? touch_idle : btn_idle;
-}
-
-static bool g_screen_on_hold;
-// The longest a view or an app may keep an untouched screen lit: lyrics left
-// open on a playing track, or an app that took a screen hold and never let go,
-// must not hold the panel on all night. [power] screen_hold_max_minutes, 30 by
-// default; 0 lets them hold for ever. The jobs that hold through
-// power_hold_screen_on() -- a scan, a firmware update -- are not capped.
-#define SCREEN_HOLD_MAX_DEFAULT_MIN 30
-static uint32_t g_screen_hold_max_ms = SCREEN_HOLD_MAX_DEFAULT_MIN * 60u * 1000u;
-static bool g_screen_view_hold; // see power_hold_screen_for_view
-static bool g_screen_app_hold;  // see power_hold_screen_for_app; protected by g_lock
-
-static bool screen_app_hold_active(void) {
-	pthread_mutex_lock(&g_lock);
-	bool hold = g_screen_app_hold;
-	pthread_mutex_unlock(&g_lock);
-	return hold;
 }
 
 // ---------------------------------------------------------------------------
@@ -1414,12 +1406,15 @@ static void suspend_to_ram(void) {
 	// 4-ter-bis. Whatever sees the cable may wake the SoC (see power.h).
 	plug_wake_arm();
 
-	// 4-quater. The panel, left powered while the screen was dark so that an
-	//           ordinary wake could be immediate. It is powered down here for
-	//           the sleep: scanning through `mem` would hold the panel, its
-	//           controller and the touch controller up all night, and nobody is
-	//           awake to see the reset. The wake from this sleep takes
-	//           power_screen_on()'s full sequence.
+	// 4-quater. The panel, left powered for the first seconds of a dark spell so
+	//           that an ordinary wake could be immediate. It is already down by
+	//           the time this wait expires (panel_off_if_dark_too_long); this call
+	//           is the guarantee for a sleep that begins before then, since
+	//           scanning through `mem` would hold the panel, its controller and
+	//           the touch controller up all night, and nobody is awake to see the
+	//           reset. power_panel_off() is idempotent, so it costs nothing
+	//           either way, and the wake from this sleep takes power_screen_on()'s
+	//           full sequence.
 	power_panel_off();
 
 	// 5. The write that stops the SoC. Blocks until the wake: everything after
@@ -1901,9 +1896,9 @@ void power_screen_off(void) {
 	// unblank a reset and the panel's own init before anything can be seen --
 	// the quarter second of dark screen between the press and the picture. Left
 	// up, the wake is the backlight returning over a frame the panel is already
-	// showing. The panel is blanked for the sleep in suspend_to_ram(), where the
-	// reset costs nothing that is being waited on, and by
-	// panel_off_if_dark_too_long() if the sleep never comes.
+	// showing. The panel is put down PANEL_OFF_AFTER_DARK_MS later by
+	// panel_off_if_dark_too_long() -- long before the sleep, when there is one
+	// -- so only a wake inside those first five seconds keeps the quick path.
 	//
 	// The true zero, not the fade's floor: the floor is a level the panel is
 	// *looked at through*, while this is a level it is never seen at. It is
@@ -2152,22 +2147,25 @@ void power_bluetooth_off(void) {
 }
 
 // The panel is kept powered while the screen is dark so an ordinary wake can be
-// immediate, but only for as long as the walk to standby. A still frame left
-// behind a dark screen for hours is how a panel picks up image retention, and
-// the sleep that would have cut the panel's power never comes while music is
-// playing -- playback holds the standby countdown back every tick. So once the
-// screen has been dark for the standby wait and the device is still awake, the
-// panel is put down anyway. The next wake then takes the full sequence, which
-// is the right trade after a dark spell this long.
+// immediate, but only for PANEL_OFF_AFTER_DARK_MS. A still frame left behind a
+// dark screen for hours is how a panel picks up image retention, and the sleep
+// that would take the panel's power is no answer: with music playing the standby
+// countdown is held back every tick, and with standby switched off it never runs
+// at all. So the panel is put down five seconds after the screen goes dark,
+// whatever else the device is doing -- playback, a dark screen the user made
+// with the power key, standby on or off. The next wake then takes the full
+// reset/init sequence, which is the right trade after five seconds.
+//
+// The standby wait (g_mem_after_ms) is not consulted here: it is the clock
+// suspend_if_idle() runs on, and by the time it expires the panel is long down.
 static void panel_off_if_dark_too_long(uint32_t now) {
 	if (g_screen_on || g_panel_blanked || !g_cfg.blank_path) {
 		return;
 	}
-	if (since(g_screen_off_at, now) < g_mem_after_ms) {
+	if (since(g_screen_off_at, now) < PANEL_OFF_AFTER_DARK_MS) {
 		return;
 	}
-	printf("power: panel off after %u s dark (standby wait %u s)\n",
-		   (unsigned)(since(g_screen_off_at, now) / 1000u), (unsigned)(g_mem_after_ms / 1000u));
+	printf("power: panel off %u s after the screen went dark\n", (unsigned)(since(g_screen_off_at, now) / 1000u));
 	power_panel_off();
 }
 
@@ -2257,21 +2255,17 @@ static void power_timer_cb(lv_timer_t *timer) {
 	// 4. auto screen-off after the configured input-idle timeout
 	//    Playing music is no reason to keep it lit: the screen goes dark on
 	//    its timeout whatever is playing, and only the standby below waits for
-	//    the music to stop. A view or an app hold keeps it lit, but not past
-	//    g_screen_hold_max_ms of nobody touching anything.
-	bool soft_hold = g_screen_view_hold || screen_app_hold_active();
-	bool soft_hold_expired = soft_hold && g_screen_hold_max_ms && input_idle >= g_screen_hold_max_ms;
-	if (g_screen_on && g_cfg.screen_off_enabled && !g_screen_on_hold && (!soft_hold || soft_hold_expired) &&
-		input_idle >= g_cfg.screen_off_timeout_ms) {
+	//    the music to stop. Neither is the page: nothing a page or an app asks
+	//    for can veto this any more (see the holds in power.h), so a hold left
+	//    behind by a page that never released it -- the first-boot welcome
+	//    screen -- or by an app that wedged cannot keep the panel lit for ever,
+	//    and lyrics up on an untouched player cannot keep it lit for half an
+	//    hour. The screen blanks on every page, on its timeout.
+	if (g_screen_on && g_cfg.screen_off_enabled && input_idle >= g_cfg.screen_off_timeout_ms) {
 		// Say why. A screen that goes dark on its own is indistinguishable
 		// from a crash unless the log records that it was the idle timer.
-		if (soft_hold_expired) {
-			printf("power: screen off after %u ms without input despite a %s hold (limit %u ms)\n", input_idle,
-				   g_screen_view_hold ? "view" : "app", g_screen_hold_max_ms);
-		} else {
-			printf("power: screen off after %u ms without input (timeout %u ms)\n", input_idle,
-				   g_cfg.screen_off_timeout_ms);
-		}
+		printf("power: screen off after %u ms without input (timeout %u ms)\n", input_idle,
+			   g_cfg.screen_off_timeout_ms);
 		power_screen_off();
 	}
 
@@ -2366,8 +2360,35 @@ long power_get_min_brightness(void) {
 	return floor;
 }
 
+// ---------------------------------------------------------------------------
+// screen holds
+//
+// These no longer keep the panel lit. The idle timer blanks the screen on its
+// timeout whatever a page or an app asks for (see power_timer_cb), which is the
+// point: a hold that was never released -- the first-boot welcome page takes one
+// and never gives it back -- used to disable blanking on every page for the rest
+// of the session, and an app that wedged while holding could do the same.
+//
+// They are kept, signatures and all, because the pages and the app SDK call
+// them. What is left of them is the release: it starts the idle window over, so
+// a page that was covered by a long job (a card scan, a firmware update) gets
+// its full timeout from the moment the job ended rather than blanking the
+// instant it announces it has finished.
+//
+// Each one remembers the state it last saw, and only a change to released does
+// anything. That is not the old veto coming back -- no timer reads it -- it is
+// what keeps the release idempotent. The player re-applies the lyrics hold on
+// every lyrics update and an app may release a hold that is already gone, so a
+// release that repeated itself would keep pushing the idle clock forward and the
+// screen would never blank at all.
+// ---------------------------------------------------------------------------
+
 void power_hold_screen_on(bool hold) {
-	g_screen_on_hold = hold;
+	static bool held; // only to fire the reset on the release; never read by the timer
+	if (hold == held) {
+		return;
+	}
+	held = hold;
 	if (!hold) {
 		// The hold was released after minutes of untouched screen (a library
 		// scan, the power menu): without resetting the idle clocks here the
@@ -2381,10 +2402,11 @@ void power_hold_screen_on(bool hold) {
 }
 
 void power_hold_screen_for_view(bool hold) {
-	if (hold == g_screen_view_hold) {
+	static bool held; // as above
+	if (hold == held) {
 		return;
 	}
-	g_screen_view_hold = hold;
+	held = hold;
 	if (!hold) {
 		// As above: the idle timer starts over from the moment the view went,
 		// not from the last touch before it came up.
@@ -2406,13 +2428,17 @@ static void app_screen_hold_released_cb(void *unused) {
 }
 
 void power_hold_screen_for_app(bool hold) {
+	// Under g_lock: an app thread sets this, and the release below may come from
+	// any of them. As above, it exists only to make the release fire once.
+	static bool held;
 	pthread_mutex_lock(&g_lock);
-	bool changed = g_screen_app_hold != hold;
-	g_screen_app_hold = hold;
+	bool changed = held != hold;
+	held = hold;
 	pthread_mutex_unlock(&g_lock);
 	if (changed && !hold) {
 		// As with the other holds: start the idle window when the hold goes,
-		// not when the screen was last touched before a long read or job.
+		// not when the screen was last touched before a long read or job. Posted
+		// rather than done here, because the caller may be an app's worker.
 		gui_post(app_screen_hold_released_cb, NULL);
 	}
 }
@@ -2547,9 +2573,6 @@ void power_init(const power_config_t *cfg, lv_display_t *disp) {
 	}
 	g_plug_poll_ms = poll_secs > 0 ? (uint32_t)poll_secs * 1000u : 0;
 	g_plug_wake_screen = config_get_bool("power", "plug_wake_screen", true);
-
-	long hold_max_min = config_get_int("power", "screen_hold_max_minutes", SCREEN_HOLD_MAX_DEFAULT_MIN);
-	g_screen_hold_max_ms = hold_max_min > 0 ? (uint32_t)hold_max_min * 60u * 1000u : 0;
 
 	g_power_timer = lv_timer_create(power_timer_cb, POWER_TICK_MS, NULL);
 

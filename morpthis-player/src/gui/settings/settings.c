@@ -165,7 +165,7 @@ static void rotate_toggle_cb(lv_event_t *e) {
 
 // The lowest level offered. A dark screen stops reading touch: a single tap
 // does nothing and the only way back is the power key -- or the double-tap
-// gesture, where it is enabled. Thirty seconds is the default; "never" is
+// gesture, where it is enabled. Five seconds is the default; "never" is
 // there for anyone who would rather not be caught out by it.
 //
 // The setting is written under [power], where it has always lived: it is read
@@ -174,11 +174,11 @@ static const struct {
 	int seconds;
 	const char *label;
 } SCREEN_OFF[] = {
-	{0, "power_never"},		 {15, "power_15_seconds"}, {30, "power_30_seconds"},
+	{0, "power_never"},		 {5, "power_5_seconds"},   {15, "power_15_seconds"}, {30, "power_30_seconds"},
 	{60, "power_1_minute"},	 {120, "power_2_minutes"}, {300, "power_5_minutes"},
 };
 #define SCREEN_OFF_COUNT ((int)(sizeof(SCREEN_OFF) / sizeof(SCREEN_OFF[0])))
-#define SCREEN_OFF_DEFAULT 30
+#define SCREEN_OFF_DEFAULT 5
 
 static int screen_off_index(void) {
 	int seconds = (int)config_get_int("power", "screen_off_seconds", SCREEN_OFF_DEFAULT);
@@ -187,7 +187,7 @@ static int screen_off_index(void) {
 			return i;
 		}
 	}
-	return 2; // the 30 second default
+	return 1; // the 5 second default
 }
 
 void settings_apply_screen_off(void) {
