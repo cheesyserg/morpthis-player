@@ -32,14 +32,46 @@ typedef struct {
 	size_t plane_bytes; // all component planes together, MCU padding included
 } jpeg_shape_t;
 
-static bool jpeg_read_shape(const uint8_t *data, size_t size, jpeg_shape_t *out) {
+static int range_read(void *user, char *buf, int n) {
+	art_input_t *in = user;
+	size_t count = in->size - in->pos;
+	if (count > (size_t)n)
+		count = n;
+	return art_read(in, NULL, in->pos, buf, count) ? (int)count : 0;
+}
+
+static void range_skip(void *user, int n) {
+	art_input_t *in = user;
+	int64_t to = (int64_t)in->pos + n;
+	if (to < 0 || to > (int64_t)in->size || fseeko(in->file, in->start + to, SEEK_SET))
+		in->pos = in->size;
+	else
+		in->pos = to;
+}
+
+static int range_eof(void *user) {
+	art_input_t *in = user;
+	return in->pos >= in->size || ferror(in->file) || (in->available && !in->available());
+}
+
+static void jpeg_start(stbi__context *s, art_input_t *input, const uint8_t *data, size_t size) {
+	if (input) {
+		stbi_io_callbacks io = {range_read, range_skip, range_eof};
+		range_skip(input, -(int)input->pos);
+		stbi__start_callbacks(s, &io, input);
+	} else {
+		stbi__start_mem(s, data, (int)size);
+	}
+}
+
+static bool jpeg_read_shape(art_input_t *input, const uint8_t *data, size_t size, jpeg_shape_t *out) {
 	stbi__jpeg *j = (stbi__jpeg *)malloc(sizeof(*j));
 	if (!j) {
 		return false;
 	}
 
 	stbi__context s;
-	stbi__start_mem(&s, data, (int)size);
+	jpeg_start(&s, input, data, size);
 	j->s = &s;
 	stbi__setup_jpeg(j);
 
@@ -65,10 +97,14 @@ static bool jpeg_read_shape(const uint8_t *data, size_t size, jpeg_shape_t *out)
 		int mcu_x = (s.img_x + h_max * 8 - 1) / (h_max * 8);
 		int mcu_y = (s.img_y + v_max * 8 - 1) / (v_max * 8);
 
-		out->plane_bytes = 0;
-		for (int i = 0; i < s.img_n; i++) {
-			out->plane_bytes += (size_t)(mcu_x * j->img_comp[i].h * 8) * (size_t)(mcu_y * j->img_comp[i].v * 8);
+		uint64_t total = 0;
+		for (int i = 0; i < s.img_n; ++i)
+			total += (uint64_t)mcu_x * mcu_y * 64 * j->img_comp[i].h * j->img_comp[i].v;
+		if (total > (UINT32_MAX - (16u << 20)) / 3) {
+			free(j);
+			return false;
 		}
+		out->plane_bytes = (size_t)total;
 		ok = out->w > 0 && out->h > 0 && out->plane_bytes > 0;
 	}
 
@@ -96,11 +132,12 @@ static size_t jpeg_peak_bytes(const jpeg_shape_t *shape, size_t out_bytes, int k
 	} else {
 		size_t blocks = shape->plane_bytes / 64; // one 8x8 block per 64 samples
 		size_t store = blocks * ((size_t)keep * keep * sizeof(short) + 2 * sizeof(uint32_t));
-		planes = shape->plane_bytes * (size_t)keep * (size_t)keep / 64;
+		planes = blocks * keep * keep;
 		during = store + planes;
 	}
 
-	after = planes + out_bytes;
+	size_t small = out_bytes / 3 * shape->comps;
+	after = (planes > out_bytes ? planes : out_bytes) + small;
 
 	// Tables, the Huffman LUTs and stb's line buffers: small next to the planes,
 	// but not nothing.
@@ -146,7 +183,11 @@ static void jpeg_planes_shrink(const stbi_uc *src, int stride, int cx, int cy, s
 
 static stbi_uc clamp_byte(int v) { return (stbi_uc)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
 
-uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t budget_bytes, int *out_w, int *out_h,
+uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t budget_bytes, int *out_w, int *out_h, size_t *peak_bytes) {
+	return jpeg_planes_decode_input(NULL, data, size, box, budget_bytes, out_w, out_h, peak_bytes);
+}
+
+uint8_t *jpeg_planes_decode_input(art_input_t *input, const uint8_t *data, size_t size, int box, size_t budget_bytes, int *out_w, int *out_h,
 							size_t *peak_bytes) {
 	if (peak_bytes) {
 		*peak_bytes = 0;
@@ -156,14 +197,11 @@ uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t bu
 	}
 
 	jpeg_shape_t shape;
-	if (!jpeg_read_shape(data, size, &shape)) {
+	if (!jpeg_read_shape(input, data, size, &shape)) {
 		return NULL;
 	}
-	// Four-component (CMYK/YCCK) files need Adobe's inverted transform; they do
-	// not turn up as cover art and the ordinary loader can have them.
-	if (shape.comps != 1 && shape.comps != 3) {
+	if (shape.comps != 1 && shape.comps != 3 && shape.comps != 4)
 		return NULL;
-	}
 
 	// The best resolution the budget will take. Full first; then, on a
 	// progressive file, the reduced decodes -- half, quarter, eighth -- each
@@ -247,7 +285,7 @@ uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t bu
 	}
 
 	stbi__context s;
-	stbi__start_mem(&s, data, (int)size);
+	jpeg_start(&s, input, data, size);
 	j->s = &s;
 	stbi__setup_jpeg(j);
 	j->scale_keep = keep;
@@ -261,7 +299,8 @@ uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t bu
 	// One shrunk plane per component, before the colour conversion rather than
 	// after: on a 4:2:0 file the chroma planes are already a quarter of the size,
 	// and nothing is ever held at full resolution in RGB.
-	stbi_uc *small[3] = {NULL, NULL, NULL};
+	int transform = j->app14_color_transform;
+	stbi_uc *small[4] = {0};
 	bool ok = true;
 	for (int i = 0; i < shape.comps && ok; i++) {
 		small[i] = (stbi_uc *)malloc((size_t)dst_w * dst_h);
@@ -292,6 +331,14 @@ uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t bu
 				rgb[p * 3] = rgb[p * 3 + 1] = rgb[p * 3 + 2] = small[0][p];
 				continue;
 			}
+			if (shape.comps == 4 && transform != 2) {
+				for (int c = 0; c < 3; ++c) {
+					int value = small[c][p], k = small[3][p];
+					rgb[p * 3 + c] = transform == 0 ? (value * k + 127) / 255 :
+						((255 - value) * (255 - k) + 127) / 255;
+				}
+				continue;
+			}
 			// JFIF YCbCr, in the same fixed-point form stb uses for its own
 			// colour conversion.
 			int y = small[0][p];
@@ -300,10 +347,13 @@ uint8_t *jpeg_planes_decode(const uint8_t *data, size_t size, int box, size_t bu
 			rgb[p * 3] = clamp_byte(y + ((91881 * cr) >> 16));
 			rgb[p * 3 + 1] = clamp_byte(y - ((22554 * cb + 46802 * cr) >> 16));
 			rgb[p * 3 + 2] = clamp_byte(y + ((116130 * cb) >> 16));
+			if (shape.comps == 4)
+				for (int c = 0; c < 3; ++c)
+					rgb[p * 3 + c] = ((255 - rgb[p * 3 + c]) * small[3][p] + 127) / 255;
 		}
 	}
 
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		free(small[i]);
 	}
 

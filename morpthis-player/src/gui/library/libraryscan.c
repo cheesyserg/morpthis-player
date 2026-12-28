@@ -14,6 +14,7 @@
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/music.h"
 #include "src/gui/nowplaying/cover.h"
+#include "src/gui/nowplaying/artcache.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/settingsrow.h"
@@ -57,6 +58,36 @@ static lv_timer_t *poll_timer;
 static char shown_file[512];
 
 static const char *sd_root;
+static bool first_scan;
+static lv_obj_t *setup_panel, *dots[3];
+static lv_timer_t *dots_timer;
+static int lit;
+
+void libraryscan_first_boot(void) {
+	first_scan = sd_root && *sd_root && library_is_open() && !library_scan_running() &&
+				 library_track_count() == 0 && library_scan_start(sd_root);
+}
+
+static void enter_player(lv_event_t *e) {
+	(void)e;
+	lv_timer_delete(dots_timer);
+	lv_obj_delete(setup_panel);
+	setup_panel = NULL;
+	dots_timer = NULL;
+}
+
+static void animate_dots(lv_timer_t *timer) {
+	(void)timer;
+	if (!library_scan_running()) {
+		enter_player(NULL);
+		return;
+	}
+	if (!power_screen_is_on())
+		return;
+	lv_obj_set_style_bg_opa(dots[lit], LV_OPA_30, 0);
+	lit = (lit + 1) % 3;
+	lv_obj_set_style_bg_opa(dots[lit], LV_OPA_COVER, 0);
+}
 
 // What the counter and the line under it are saying, so that the two are
 // written only when that has changed. The poll runs five passes a second and the
@@ -119,7 +150,8 @@ static void poll_cb(lv_timer_t *timer) {
 
 		char line[64];
 		snprintf(line, sizeof(line), "%d%%", art_total ? art_done * 100 / art_total : 0);
-		lv_label_set_text(progress_label, line);
+		if (strcmp(lv_label_get_text(progress_label), line))
+			lv_label_set_text(progress_label, line);
 		lv_obj_set_hidden(progress_label, false);
 		return;
 	}
@@ -758,6 +790,8 @@ static void update_note_cb(void *user) {
 
 // On the scan thread: everything it says goes over to the interface thread.
 static void update_listener(library_update_event_t event, int added, int removed, int updated) {
+	if (event == LIBRARY_UPDATE_FINISHED && (removed || updated))
+		artcache_forget_albums();
 	update_note_t *note = malloc(sizeof(*note));
 	if (!note) {
 		return;
@@ -807,6 +841,34 @@ static void precache_progress(int done, int total, void *user) {
 static void precache_finish_hook(void) {
 	cover_precache_albums(library_scan_stopping, precache_progress, NULL);
 	library_scan_artwork_done();
+}
+
+void libraryscan_after_setup(void) {
+	if (!first_scan)
+		return;
+	first_scan = false;
+	if (!library_scan_running())
+		return;
+	setup_panel = lv_obj_create(lv_layer_top());
+	lv_obj_add_style(setup_panel, &theme_style_screen, 0);
+	lv_obj_set_size(setup_panel, lv_pct(100), lv_pct(100));
+	lv_obj_set_scrollable(setup_panel, false);
+	lv_obj_t *label = lv_label_create(setup_panel);
+	lv_label_set_text(label, tr("scan_2"));
+	lv_obj_set_style_text_font(label, &font_ui_24, 0);
+	lv_obj_align(label, LV_ALIGN_CENTER, 0, -38);
+	lit = 0;
+	for (int i = 0; i < 3; ++i) {
+		dots[i] = lv_obj_create(setup_panel);
+		lv_obj_remove_style_all(dots[i]);
+		lv_obj_set_size(dots[i], 10, 10);
+		lv_obj_set_style_radius(dots[i], LV_RADIUS_CIRCLE, 0);
+		lv_obj_set_style_bg_color(dots[i], theme()->accent, 0);
+		lv_obj_set_style_bg_opa(dots[i], i == lit ? LV_OPA_COVER : LV_OPA_30, 0);
+		lv_obj_align(dots[i], LV_ALIGN_CENTER, (i - 1) * 22, 0);
+	}
+	make_button(setup_panel, "ok", theme()->accent, enter_player);
+	dots_timer = lv_timer_create(animate_dots, 240, NULL);
 }
 
 void libraryscan_init(gui_config_t *cfg) {

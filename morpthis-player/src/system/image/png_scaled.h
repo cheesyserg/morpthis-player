@@ -25,6 +25,8 @@
 // below half of min_box. Returns a malloc'd w*h*3 buffer (caller frees) or NULL
 // when the file is not a PNG this decoder reads. src_w/src_h, when not NULL,
 // receive the source dimensions, for logging the cost against what it decoded.
+#include "art_input.h"
+uint8_t *png_scaled_decode_input(art_input_t *input, const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h, int *src_w, int *src_h);
 uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h, int *src_w,
 						   int *src_h);
 

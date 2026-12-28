@@ -13,6 +13,7 @@
 #include "src/gui/nowplaying/chapters.h"
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/nowplaying/coverloader.h"
+#include "artcache.h"
 #include "src/gui/library/medialist.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/board_profile.h"
@@ -133,8 +134,8 @@ static bool progress_running;
 // asked for -- playback runs in real time, so the arithmetic is exact -- and
 // the drawing happens only when it would actually differ by a pixel. On a
 // four-minute track that is about twice a second for each of the two, out of
-// sixteen chances; the rest of the ticks cost a subtraction and a comparison.
-#define SMOOTH_PERIOD_MS 60
+// about 45 opportunities. Unchanged pixels do not invalidate the cover.
+#define SMOOTH_PERIOD_MS 22
 
 // How many fast polls to keep running after playback stops, so the queue gets
 // its chance to start the next track before the timer relaxes.
@@ -833,6 +834,29 @@ static void set_progress_label(double current_secs, double total_secs) {
 // True while a decode is in flight at the worker.
 static bool cover_request_outstanding;
 static uint32_t cover_requested_at;
+static lv_timer_t *warm_timer;
+static bool neighbors_queued;
+
+static void warm_timer_cb(lv_timer_t *timer) {
+	if (!power_screen_is_on() || lv_tick_elaps(cover_requested_at) >= 5000) {
+		artcache_idle();
+		lv_timer_pause(timer);
+		return;
+	}
+	if (neighbors_queued || cover_request_outstanding || sheet_travelling ||
+		lv_display_get_inactive_time(NULL) < 500)
+		return;
+	neighbors_queued = true;
+	// The playlist belongs to the GUI thread. Pass only copied paths.
+	int pos = playlist_current_index();
+	if (pos >= 0) {
+		char prev[512] = {0}, next[512] = {0};
+		if (pos > 0)
+			playlist_path_at(pos - 1, prev, sizeof(prev));
+		playlist_peek_auto(next, sizeof(next));
+		coverloader_warm(prev, next);
+	}
+}
 
 static cover_identity_t cover_shown_id;
 
@@ -3399,7 +3423,7 @@ static void reload_cover(const char *filepath) {
 		// pixel to one, held at the top of the panel.
 		int cover_w = backdrop_is_studio ? studio_cover_geometry(NULL) : cover_art_w;
 		int cover_h = backdrop_is_studio ? cover_w : cover_art_h;
-		cover_set_player_cover_size(cover_w == cover_h ? cover_w : 0);
+		cover_set_player_dimensions(cover_w, cover_h);
 
 		// Asked for at the size it is drawn: studio_bg is the size of the panel
 		// and LVGL would otherwise rescale a smaller source on every frame the
@@ -3407,6 +3431,11 @@ static void reload_cover(const char *filepath) {
 		// no longer works at this size anyway (see build_images): a backdrop is
 		// only decoded to the half-size copy its blur is made from.
 		cover_requested_at = lv_tick_get();
+		neighbors_queued = false;
+		if (warm_timer) {
+			lv_timer_reset(warm_timer);
+			lv_timer_resume(warm_timer);
+		}
 		coverloader_request_player(filepath, cover_w, cover_h, backdrop_w,
 								   backdrop_is_full ? backdrop_studio_h : backdrop_h, cover_shown_id, apply_cover_result);
 		cover_request_outstanding = true;
@@ -3415,10 +3444,21 @@ static void reload_cover(const char *filepath) {
 	}
 }
 
+void player_prime_cover(const char *path) {
+	if (layout_choice == PLAYER_LAYOUT_STANDARD && cover_img && path && *path) {
+		snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", path);
+		reload_cover(path);
+	}
+}
+
+void player_collect_boot_cover(void) { apply_cover_result(NULL); }
+
 static void refresh_cover(const char *filepath) {
 	if (!cover_img)
 		return;
 
+	if (cover_request_outstanding && filepath && *filepath && !strcmp(filepath, cover_shown_path))
+		return;
 	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", filepath ? filepath : "");
 
 	reload_cover(filepath);
@@ -3431,6 +3471,8 @@ void player_release_artwork(void) {
 
 	drop_cover(true);
 	coverloader_release_player();
+	if (warm_timer)
+		lv_timer_pause(warm_timer);
 	cover_shown_path[0] = '\0';
 	cover_shown_id = (cover_identity_t){0};
 	cover_request_outstanding = false;
@@ -3460,6 +3502,7 @@ static void apply_cover_result(void *unused) {
 
 	cover_image_t new_cover, new_backdrop;
 	bool finished = false;
+	uint64_t old_key = cover_shown_id.cache_key;
 	bool has_cover = coverloader_take_player(&new_cover, &new_backdrop, &finished, &cover_shown_id);
 
 	if (!finished) {
@@ -3478,7 +3521,7 @@ static void apply_cover_result(void *unused) {
 		// and its buffer has to outlive every widget that still points at it.
 		// Those pointers are all moved over in this block, so it is only handed
 		// to the loader at the end of it.
-		uint8_t *old_cover = current_cover.pixels;
+		cover_image_t old_cover = current_cover;
 		uint8_t *old_backdrop = current_backdrop.pixels;
 
 		current_cover = new_cover;
@@ -3535,7 +3578,9 @@ static void apply_cover_result(void *unused) {
 		// draws, so asking for the two containers as well adds no pixels and only
 		// hides which change caused the repaint.
 
-		coverloader_retire(old_cover, old_backdrop);
+		if (old_key)
+			artcache_return(old_key, old_cover);
+		coverloader_retire(old_key ? NULL : old_cover.pixels, old_backdrop);
 		cover_serial++;
 	}
 	if (!has_cover) {
@@ -5075,7 +5120,7 @@ static void player_apply_geometry(bool force) {
 	// and an entry the pass wrote at the other size is one the player will never
 	// ask for. Getting this wrong costs a full decode per album, so it is set
 	// here as well as there.
-	cover_set_player_cover_size(cover_art_w == cover_art_h ? cover_art_w : 0);
+	cover_set_player_dimensions(cover_art_w, cover_art_h);
 
 	lv_obj_set_size(player_menu, cover_box_w, menu_height);
 	lv_obj_set_size(cover_panel, cover_box_w, cover_box_h);
@@ -5105,6 +5150,9 @@ void player_init(gui_config_t *cfg) {
 	// The artwork decodes on the shared worker; make sure it exists before
 	// the first track can be started. Safe to call more than once.
 	coverloader_start();
+	warm_timer = lv_timer_create(warm_timer_cb, 500, NULL);
+	if (warm_timer)
+		lv_timer_pause(warm_timer);
 
 	lv_obj_add_style(player_screen, &theme_style_screen, 0);
 
@@ -5175,8 +5223,8 @@ void player_init(gui_config_t *cfg) {
 
 	// What the scan's artwork pass renders the sleeve at. Square only: every
 	// arrangement but Immersive draws it in a square box, and Immersive's
-	// full-panel crop has no cached size of its own.
-	cover_set_player_cover_size(cover_art_w == cover_art_h ? cover_art_w : 0);
+	// full-panel crop uses its own rectangular cache key.
+	cover_set_player_dimensions(cover_art_w, cover_art_h);
 
 	// The two surfaces the V1's screen-sized blur shows through. A style
 	// rather than local properties, so the words' look and Studio can set and
@@ -5843,6 +5891,7 @@ void player_init(gui_config_t *cfg) {
 	// exists -- and whether the controls follow the sleeve's colour, which is
 	// off unless it was switched on.
 	cover_tint = config_get_bool("screen", "player_cover_tint", false);
+	cover_set_tint_backdrop(config_get_bool("screen", "player_tint_backdrop", false));
 	int saved = (int)config_get_int("screen", "player_layout_alt", 0);
 	layout_choice = (saved == (int)PLAYER_LAYOUT_ALTERNATIVE)  ? PLAYER_LAYOUT_ALTERNATIVE
 						: (saved == (int)PLAYER_LAYOUT_STUDIO)	   ? PLAYER_LAYOUT_STUDIO

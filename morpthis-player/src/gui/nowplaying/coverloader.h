@@ -31,6 +31,7 @@
 
 // Starts the worker. Safe to call more than once.
 void coverloader_start(void);
+void coverloader_warm(const char *prev, const char *next);
 
 // Asks for the artwork of `path` at `size` pixels, for `slot`. Returns
 // immediately. Any earlier request on this slot is abandoned.

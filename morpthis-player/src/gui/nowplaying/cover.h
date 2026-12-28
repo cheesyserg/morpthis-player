@@ -36,8 +36,7 @@ typedef enum {
 	COVER_FIT_COVER,   // fills the box edge to edge, centre-cropping the rest
 } cover_fit_t;
 
-// Decodes the cover art of a track (embedded picture first, then a cover file
-// in its folder) into a box_w x box_h box.
+// Decodes folder or embedded artwork into a box_w x box_h box.
 bool cover_load_for_file(const char *filepath, int box_w, int box_h, cover_fit_t fit, cover_image_t *out);
 
 // Same for a folder: only looks at cover.jpg / folder.png / ... inside it.
@@ -108,6 +107,7 @@ void cover_free(cover_image_t *img);
 // a dark UI darkens the picture, a light one washes it out towards white.
 // Takes effect the next time a backdrop is built.
 void cover_set_backdrop_light(bool light);
+void cover_set_tint_backdrop(bool enabled);
 
 // Whether the blurred backdrop is built the right way up.
 //
@@ -166,10 +166,11 @@ bool cover_thumb_cached(const char *path, int size, cover_image_t *out);
 // finds what the scan pass wrote.
 bool cover_thumb_cached_fit(const char *path, int size, bool fit_cover, cover_image_t *out);
 
-// The square the player draws its sleeve in, or 0 when it is not square. The
+// The exact dimensions of the player sleeve, including Immersive. The
 // scan's artwork pass renders one cover-fit entry at this size per album, so a
 // track change is a read instead of a decode.
-void cover_set_player_cover_size(int size);
+void cover_set_player_dimensions(int w, int h);
+void cover_warm_path(const char *path, int w, int h);
 
 // The square the list rows draw their thumbnails in. The rows and the
 // pre-render below both ask this, so they cannot end up at different sizes --

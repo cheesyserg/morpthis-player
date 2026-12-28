@@ -1,4 +1,7 @@
 #include "cover.h"
+#include "artcache.h"
+#include "src/system/device/system.h"
+#include <fcntl.h>
 
 #include <dirent.h>
 #include <pthread.h>
@@ -61,10 +64,13 @@
 // theme) so the text on top of it stays readable. 100 = untouched.
 #define BACKDROP_BRIGHTNESS_PCT 42
 
-static bool backdrop_light;
-static bool backdrop_upright;
-static bool backdrop_from_bottom;
-static int backdrop_band_pct;
+static _Atomic bool tint_backdrop;
+void cover_set_tint_backdrop(bool enabled) { tint_backdrop = enabled; }
+
+static _Atomic bool backdrop_light;
+static _Atomic bool backdrop_upright;
+static _Atomic bool backdrop_from_bottom;
+static _Atomic int backdrop_band_pct;
 
 void cover_set_backdrop_light(bool light) { backdrop_light = light; }
 
@@ -130,7 +136,7 @@ static void raw_free(raw_image_t *img) {
 // large budget so a PC music library loses no artwork.
 #define DECODE_BUDGET_MIN_BYTES (2 * 1024 * 1024)
 #ifdef HOST_BUILD
-#define DECODE_BUDGET_MAX_BYTES (64 * 1024 * 1024)
+#define DECODE_BUDGET_MAX_BYTES (8 * 1024 * 1024)
 #define DECODE_BUDGET_DIVISOR 1
 #define DECODE_BUDGET_RESERVE_BYTES (3 * 1024 * 1024)
 #else
@@ -142,7 +148,7 @@ static void raw_free(raw_image_t *img) {
 // Set only while the album artwork pass runs (see cover_precache_albums). One
 // image at a time, with the scan's progress page up and nothing else asking
 // for pixels.
-static volatile bool decode_budget_relaxed;
+static _Thread_local bool decode_budget_relaxed;
 
 static size_t read_mem_available(void) {
 	FILE *f = fopen("/proc/meminfo", "r");
@@ -213,7 +219,7 @@ static uint64_t now_ms(void) {
 // cannot afford. That is how the stock player shows poster-sized covers on the
 // same 64 MB. Progressive JPEGs and PNGs fall back to stb_image under the
 // memory budget.
-static bool decode_raw(const uint8_t *data, size_t size, int max_box, raw_image_t *out) {
+static bool decode_raw(art_input_t *input, const uint8_t *data, size_t size, int max_box, raw_image_t *out) {
 	memset(out, 0, sizeof(*out));
 
 	if (!data || size == 0)
@@ -222,7 +228,7 @@ static bool decode_raw(const uint8_t *data, size_t size, int max_box, raw_image_
 	if (size >= 2 && data[0] == 0xFF && data[1] == 0xD8 && max_box > 0) {
 		int w = 0, h = 0, src_w = 0, src_h = 0;
 		uint64_t t0 = now_ms();
-		uint8_t *pixels = jpeg_scaled_decode(data, size, max_box, &w, &h, &src_w, &src_h);
+		uint8_t *pixels = jpeg_scaled_decode_input(input, data, size, max_box, &w, &h, &src_w, &src_h);
 		if (pixels) {
 			// Both sizes, because the output on its own says nothing about what
 			// happened: TJpgDec only ever halves, and a picture already smaller
@@ -251,7 +257,12 @@ static bool decode_raw(const uint8_t *data, size_t size, int max_box, raw_image_
 		// below.
 		size_t peak = 0;
 		uint64_t t1 = now_ms();
-		pixels = jpeg_planes_decode(data, size, max_box * 2, decode_budget_bytes(), &w, &h, &peak);
+		size_t limit = decode_budget_bytes();
+		if (!input && size >= (9u << 20))
+			return false;
+		if (!input && size > 1024 * 1024 && limit > (9u << 20) - size)
+			limit = (9u << 20) - size;
+		pixels = jpeg_planes_decode_input(input, data, size, max_box * 2, limit, &w, &h, &peak);
 		if (pixels) {
 			fprintf(stderr, "cover: decoded progressive jpeg to %dx%d (planes, peak about %zu KB) in %llu ms\n", w, h,
 					peak / 1024, (unsigned long long)(now_ms() - t1));
@@ -275,7 +286,7 @@ static bool decode_raw(const uint8_t *data, size_t size, int max_box, raw_image_
 		// enough to average over, as on the JPEG path.
 		int w = 0, h = 0, src_w = 0, src_h = 0;
 		uint64_t t0 = now_ms();
-		uint8_t *pixels = png_scaled_decode(data, size, max_box * 2, &w, &h, &src_w, &src_h);
+		uint8_t *pixels = png_scaled_decode_input(input, data, size, max_box * 2, &w, &h, &src_w, &src_h);
 		if (pixels) {
 			fprintf(stderr, "cover: decoded png %dx%d -> %dx%d in %llu ms\n", src_w, src_h, w, h,
 					(unsigned long long)(now_ms() - t0));
@@ -287,15 +298,19 @@ static bool decode_raw(const uint8_t *data, size_t size, int max_box, raw_image_
 		// Interlaced or 16-bit: falls through to stb, under the memory budget.
 	}
 
+	if (input)
+		return false; // the contiguous fallback requires a complete buffer
 	int w = 0, h = 0, comp = 0;
 	if (!stbi_info_from_memory(data, (int)size, &w, &h, &comp))
 		return false;
 	if (w <= 0 || h <= 0)
 		return false;
 	int bpp = PNG_DECODE_BYTES_PER_PIXEL;
-	size_t needed = (size_t)w * (size_t)h * (size_t)bpp;
+	if ((uint64_t)w * h * bpp > DECODE_BUDGET_MAX_BYTES)
+		return false;
+	size_t needed = (size_t)w * h * bpp;
 	size_t budget = decode_budget_bytes();
-	if (needed > budget) {
+	if (needed > budget || size > (9u << 20) - needed) {
 		// Better no artwork than an allocation that wedges the whole player
 		// halfway down a folder.
 		fprintf(stderr, "cover: skipping %dx%d artwork, decoding it would need about %zu KB (budget %zu KB)\n", w, h,
@@ -693,8 +708,43 @@ static bool pack_rgb565(const uint8_t *rgb, int w, int h, cover_image_t *out) {
 	if (!buf)
 		return false;
 
-	for (int i = 0; i < w * h; i++) {
-		buf[i] = rgb_to_rgb565_rounded(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+	// Serpentine Floyd-Steinberg. Keep errors in sixteenths and absorb
+	// the two edge columns in padding. Tiny list images use plain rounding.
+	int stride = (w + 2) * 3;
+	int16_t *errors = w > 72 ? calloc(2 * stride, sizeof(*errors)) : NULL;
+	if (!errors) {
+		for (int i = 0; i < w * h; ++i)
+			buf[i] = rgb_to_rgb565_rounded(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+	} else {
+		int16_t *row = errors + 3, *next = row + stride;
+		for (int y = 0; y < h; ++y) {
+			int dir = (y & 1) ? -1 : 1;
+			memset(next - 3, 0, stride * sizeof(*next));
+			for (int x = dir > 0 ? 0 : w - 1; x >= 0 && x < w; x += dir) {
+				const uint8_t *p = rgb + (y * w + x) * 3;
+				int v[3];
+				for (int c = 0; c < 3; ++c)
+					v[c] = dither_channel(p[c], (row[x * 3 + c] + 8) >> 4);
+				uint16_t q = rgb_to_rgb565_rounded(v[0], v[1], v[2]);
+				if (p[0] < 32 && abs(p[0] - p[1]) < 3 && abs(p[0] - p[2]) < 3) {
+					int gray = (v[0] + 2 * v[1] + v[2] + 16) >> 5;
+					q = (gray << 11) | (gray << 6) | gray;
+				}
+				buf[y * w + x] = q;
+				int actual[] = {(q >> 11) * 255 / 31, ((q >> 5) & 63) * 255 / 63, (q & 31) * 255 / 31};
+				for (int c = 0; c < 3; ++c) {
+					int at = x * 3 + c, err = v[c] - actual[c];
+					row[at + dir * 3] += err * 7;
+					next[at - dir * 3] += err * 3;
+					next[at] += err * 5;
+					next[at + dir * 3] += err;
+				}
+			}
+			int16_t *tmp = row;
+			row = next;
+			next = tmp;
+		}
+		free(errors);
 	}
 
 	memset(out, 0, sizeof(*out));
@@ -741,6 +791,25 @@ static void scaled_geometry(const raw_image_t *src, int box_w, int box_h, cover_
 
 // Builds the visible picture: COVER_FIT_COVER crops to the box's aspect ratio,
 // anything else fits the whole image inside the box.
+// Integer box average directly into caller-owned RGB565 rows.
+static void thumb_reduce(const uint16_t *src, int side, uint16_t *dst, int size) {
+	for (int y = 0; y < size; ++y) {
+		int y0 = y * side / size, y1 = (y + 1) * side / size;
+		for (int x = 0; x < size; ++x) {
+			int x0 = x * side / size, x1 = (x + 1) * side / size;
+			unsigned r = 0, g = 0, b = 0, n = (x1 - x0) * (y1 - y0);
+			for (int j = y0; j < y1; ++j)
+				for (int i = x0; i < x1; ++i) {
+					uint16_t p = src[j * side + i];
+					r += p >> 11;
+					g += (p >> 5) & 63;
+					b += p & 31;
+				}
+			dst[y * size + x] = (((r + n / 2) / n) << 11) | (((g + n / 2) / n) << 5) | ((b + n / 2) / n);
+		}
+	}
+}
+
 static bool make_scaled(const raw_image_t *src, int box_w, int box_h, cover_fit_t fit, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
 	if (box_w < 1 || box_h < 1)
@@ -1137,7 +1206,7 @@ typedef struct {
 // Decodes once and produces every requested image from that one decode. The
 // expensive part is the JPEG, not the scaling, so a track change asking for
 // both the cover and its backdrop still only decodes once.
-static bool build_images(const uint8_t *data, size_t size, const image_request_t *reqs, int n, cover_image_t *outs) {
+static bool build_images(art_input_t *input, const uint8_t *data, size_t size, const image_request_t *reqs, int n, cover_image_t *outs) {
 	for (int i = 0; i < n; i++) {
 		memset(&outs[i], 0, sizeof(outs[i]));
 	}
@@ -1172,10 +1241,29 @@ static bool build_images(const uint8_t *data, size_t size, const image_request_t
 	}
 
 	raw_image_t raw;
-	if (!decode_raw(data, size, max_box, &raw)) {
+	if (!decode_raw(input, data, size, max_box, &raw)) {
 		return false;
 	}
 
+	// A square sleeve contains the whole square source. Non-square art
+	// still needs a separate contain crop so the list shows all of it.
+	if (n == 2 && !reqs[1].backdrop && reqs[0].fit == COVER_FIT_CONTAIN &&
+		reqs[1].fit == COVER_FIT_COVER && reqs[0].w == reqs[0].h && reqs[1].w == reqs[1].h &&
+		raw.w == raw.h && raw.w >= reqs[0].w && reqs[1].w >= reqs[0].w && reqs[0].w > 0 &&
+		make_scaled(&raw, reqs[1].w, reqs[1].h, COVER_FIT_COVER, &outs[1])) {
+		int side = reqs[0].w;
+		outs[0].pixels = malloc(side * side * 2);
+		if (outs[0].pixels) {
+			thumb_reduce((const uint16_t *)outs[1].pixels, reqs[1].w, (uint16_t *)outs[0].pixels, side);
+			outs[0].dsc = outs[1].dsc;
+			outs[0].dsc.data = outs[0].pixels;
+			outs[0].dsc.data_size = side * side * 2;
+			outs[0].dsc.header.w = outs[0].dsc.header.h = side;
+			outs[0].dsc.header.stride = side * 2;
+		}
+		raw_free(&raw);
+		return outs[0].pixels != NULL;
+	}
 	bool first_ok = false;
 	for (int i = 0; i < n; i++) {
 		bool ok;
@@ -1212,11 +1300,8 @@ static bool build_images(const uint8_t *data, size_t size, const image_request_t
 
 static bool build_images_safely(const uint8_t *data, size_t size, const image_request_t *reqs, int n,
 								cover_image_t *outs) {
-	// The budget guard lives inside decode_raw and applies to the stb path only:
-	// baseline JPEGs go through the scaled decoder, whose memory use is set by
-	// the requested output rather than the source, so a poster-sized cover needs
-	// no refusing at all.
-	return build_images(data, size, reqs, n, outs);
+	// Scaled decoders bound their output before allocating it.
+	return build_images(NULL, data, size, reqs, n, outs);
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,7 +1349,49 @@ static cover_build_t build_from_sources(const char *path, bool is_dir, const ima
 		memset(&outs[i], 0, sizeof(outs[i]));
 	}
 
-	for (int i = 0; i < ALBUMART_CANDIDATES; i++) {
+	// Prefer the shared folder image. A saved embedded range can skip
+	// directory lookup entirely after a successful first pass.
+	off_t start = 0;
+	size_t length = 0;
+	bool folder_first = !is_dir && !library_art_range(path, &start, &length, false);
+	for (int attempt = 0; attempt < ALBUMART_CANDIDATES; attempt++) {
+		int i = folder_first ? 1 - attempt : attempt;
+		art_input_t input = {0};
+		bool opened = !is_dir && albumart_open_range(path, i, &input, start, length);
+		if (opened) {
+			if (storage_card_attached())
+				input.available = storage_card_attached;
+			uint8_t edge[8192];
+			size_t part = input.size < 4096 ? input.size : 4096;
+			bool readable = art_read(&input, NULL, 0, edge, part);
+			uint64_t id = 0;
+			if (readable && identity && art_read(&input, NULL, input.size - part, edge + part, part)) {
+				id = bytes_id(edge, part * 2) ^ input.size;
+				if (id && id == identity->source) {
+					art_close(&input);
+					crumb_set_artwork(NULL);
+					return COVER_BUILD_REUSED;
+				}
+			}
+			had_bytes = true;
+			bool ok = readable && build_images(&input, edge, input.size, reqs, n, outs);
+			art_close(&input);
+			if (ok) {
+				if (identity)
+					identity->source = id;
+				crumb_set_artwork(NULL);
+				return COVER_BUILD_OK;
+			}
+			for (int j = 0; j < n; ++j)
+				cover_free(&outs[j]);
+			if (input.available && !input.available())
+				break;
+			// Only uncommon PNG variants need stb's contiguous fallback.
+			if (!readable || edge[0] != 0x89 || input.size > 1024 * 1024)
+				continue;
+		}
+		if (!is_dir && i == 1 && !opened && !strstr(path, "?track="))
+			continue; // the range reader already searched this directory
 		albumart_t art;
 		bool loaded = is_dir ? albumart_load_dir_candidate(path, i, &art) : albumart_load_candidate(path, i, &art);
 		if (!loaded) {
@@ -1403,7 +1530,7 @@ uint8_t *cover_load_image_rgb(const char *path, int box_w, int box_h, cover_fit_
 
 	int max_box = box_w > box_h ? box_w : box_h;
 	raw_image_t raw;
-	if (!decode_raw(data, got, max_box, &raw)) {
+	if (!decode_raw(NULL, data, got, max_box, &raw)) {
 		free(data);
 		return NULL;
 	}
@@ -1501,6 +1628,56 @@ static uint64_t bytes_id(const uint8_t *data, size_t size) {
 	return h ? h : 1;
 }
 
+// The scan already has size and mtime. Only unindexed paths need a stat.
+static uint64_t artwork_key(const char *path, int w, int h, bool thumb, char source[1024]) {
+	uint64_t mapped = artcache_album(path, w, h, thumb);
+	if (mapped) {
+		snprintf(source, 1024, "%s", path);
+		return mapped;
+	}
+	int64_t bytes, mtime;
+	if (!library_album_art_path(path, source, 1024, &bytes, &mtime)) {
+		snprintf(source, 1024, "%s", path);
+		struct stat st;
+		if (stat(source, &st))
+			return 0;
+		bytes = st.st_size;
+		mtime = st.st_mtime;
+	}
+	return artcache_key(source, bytes, mtime, w, h, thumb);
+}
+
+// Four Bayer phases per row. Repeat the precomputed row pattern across
+// the panel once. LVGL only sees the finished RGB565 background.
+static bool make_tint(const cover_image_t *cover, int w, int h, cover_image_t *out) {
+	if (w < 1 || h < 1)
+		return false;
+	uint16_t *pixels = malloc((size_t)w * h * 2);
+	if (!pixels)
+		return false;
+	uint32_t tone = cover_dominant_tone(cover);
+	for (int y = 0; y < h; ++y) {
+		int level = 100 - y * 74 / h;
+		uint16_t phase[4];
+		for (int i = 0; i < 4; ++i) {
+			int d = BAYER4[y & 3][i];
+			phase[i] = rgb_to_rgb565(dither_channel(((tone >> 16) & 255) * level >> 8, d),
+									  dither_channel(((tone >> 8) & 255) * level >> 8, d / 2),
+									  dither_channel((tone & 255) * level >> 8, d));
+		}
+		for (int x = 0; x < w; ++x)
+			pixels[y * w + x] = phase[x & 3];
+	}
+	out->pixels = (uint8_t *)pixels;
+	out->dsc = cover->dsc;
+	out->dsc.data = out->pixels;
+	out->dsc.data_size = w * h * 2;
+	out->dsc.header.w = w;
+	out->dsc.header.h = h;
+	out->dsc.header.stride = w * 2;
+	return true;
+}
+
 static bool player_cache_key(const char *path, int w, int h, char key[32], uint64_t *value);
 static bool thumb_db_load(const char *key, cover_image_t *out, bool *has_image);
 static void thumb_db_store(const char *key, const cover_image_t *img, bool has_image);
@@ -1515,22 +1692,34 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 	// Scan entries supply square sleeves. Keep portrait sleeves under a
 	// separate key and rebuild the reflected or frosted background from
 	// the displayed crop, using the same treatment as a fresh decode.
-	char key[32];
-	uint64_t cache_key = 0;
-	bool cacheable = cover_out && cover_w > 0 && cover_h > 0 &&
-					 player_cache_key(filepath, cover_w, cover_h, key, &cache_key);
-	if (cacheable) {
+	bool tinted = tint_backdrop && cover_out && backdrop_out && !backdrop_from_bottom;
+	char source[1024], key[32];
+	uint64_t cache_key = artwork_key(filepath, cover_w, cover_h, false, source);
+	if (cover_out && cover_w > 0 && cover_h > 0 && cover_w <= 240 && cover_h <= 320) {
 		if (cache_key && cache_key == identity->cache_key)
 			return true;
 		cover_image_t cached = {0};
-		bool has_image = false;
-		if (thumb_db_load(key, &cached, &has_image) && has_image &&
-			(cached.dsc.header.w != cover_w || cached.dsc.header.h != cover_h))
-			cover_free(&cached);
+		art_result_t hit = artcache_load(cache_key, cover_w, cover_h, false, &cached);
+		if (hit == ART_EMPTY)
+			return false;
+		if (hit == ART_MISS) {
+			// Migrate existing SQLite sleeves on first use.
+			bool found = false;
+			uint64_t legacy;
+			if (player_cache_key(source, cover_w, cover_h, key, &legacy) &&
+				thumb_db_load(key, &cached, &found) && found) {
+				if (cached.dsc.header.w == cover_w && cached.dsc.header.h == cover_h)
+					artcache_store(cache_key, false, &cached, NULL);
+				else
+					cover_free(&cached);
+			}
+		}
 		if (cached.pixels) {
 			*identity = (cover_identity_t){.cache_key = cache_key};
 			*cover_out = cached;
-			if (backdrop_out) {
+			if (tinted) {
+				make_tint(cover_out, backdrop_w, backdrop_h, backdrop_out);
+			} else if (backdrop_out) {
 				raw_image_t raw = {.w = cover_w, .h = cover_h, .pixels = unpack_rgb(&cached)};
 				if (raw.pixels) {
 					make_backdrop(&raw, backdrop_w, backdrop_h, backdrop_from_bottom, cover_w, cover_h, backdrop_out);
@@ -1559,7 +1748,7 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 		cover_index = n;
 		reqs[n++] = (image_request_t){.w = cover_w, .h = cover_h, .fit = COVER_FIT_COVER, .backdrop = false};
 	}
-	if (backdrop_out) {
+	if (backdrop_out && !tinted) {
 		backdrop_index = n;
 		// With from_bottom the band is cut out of the cover's own crop (see
 		// make_backdrop), so the cover's box travels with the request; without
@@ -1580,15 +1769,18 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 	// A sleeve decoded here is the same picture the scan pass would have written,
 	// so keep it: the next track of this album costs a read, and a scan that has
 	// already run and skipped this one is filled in.
-	if (ok && cacheable && cover_index >= 0 && results[cover_index].pixels) {
-		thumb_db_store(key, &results[cover_index], true);
-	}
+	if (ok && cover_index >= 0 && results[cover_index].pixels)
+		artcache_store(cache_key, false, &results[cover_index], NULL);
+	else if (built == COVER_BUILD_NONE && !strcmp(source, filepath))
+		artcache_store(cache_key, false, NULL, NULL);
 
 	// A missing backdrop is survivable; the controls just stay plain.
 	if (cover_index >= 0)
 		*cover_out = results[cover_index];
 	if (backdrop_index >= 0)
 		*backdrop_out = results[backdrop_index];
+	if (ok && tinted)
+		make_tint(cover_out, backdrop_w, backdrop_h, backdrop_out);
 
 	return ok;
 }
@@ -1756,7 +1948,11 @@ static bool try_cache_db(const char *base) {
 	return true;
 }
 
+static void ram_clear(void);
+
 void cover_cache_reopen_if_replaced(void) {
+	artcache_open(strcmp(thumb_db_base, "/tmp") ? thumb_db_base : NULL);
+	ram_clear();
 	pthread_mutex_lock(&thumb_db_lock);
 	if (thumb_db && thumb_db_path[0] && file_identity_changed(thumb_db_path, &thumb_db_identity)) {
 		printf("cover: %s was deleted or replaced; opening it again\n", thumb_db_path);
@@ -1774,16 +1970,13 @@ void cover_cache_reopen_if_replaced(void) {
 // The heavy app tier: the page cache goes back to the kernel, the connection
 // and the card side of the cache stay as they are.
 void cover_cache_release_memory(void) {
+	artcache_trim();
 	pthread_mutex_lock(&thumb_db_lock);
 	if (thumb_db) {
 		sqlite3_db_release_memory(thumb_db);
 	}
 	pthread_mutex_unlock(&thumb_db_lock);
 }
-
-// Defined with the RAM cache further down; the keys are path based, so moving
-// the cache invalidates every entry.
-static void ram_clear(void);
 
 void cover_set_cache_dir(const char *sd_root) {
 	pthread_mutex_lock(&thumb_db_lock);
@@ -1802,6 +1995,7 @@ void cover_set_cache_dir(const char *sd_root) {
 
 	pthread_mutex_unlock(&thumb_db_lock);
 
+	artcache_open(ok && sd_root && !strcmp(sd_root, thumb_db_base) ? sd_root : NULL);
 	ram_clear();
 
 	if (!ok) {
@@ -2074,7 +2268,7 @@ void metadata_cache_flush(void) {
 // entry size, so a carousel-sized picture cannot evict a screenful of list
 // thumbnails.
 #define THUMB_RAM_BYTES (384 * 1024)
-#define THUMB_RAM_ENTRIES 192
+#define THUMB_RAM_ENTRIES 96
 // Large enough for the player's sleeve at the compact layout's size (about
 // 24 KB), so replaying an album does not go to the card at all.
 #define THUMB_RAM_MAX_ENTRY (32 * 1024)
@@ -2098,7 +2292,7 @@ static pthread_mutex_t ram_lock = PTHREAD_MUTEX_INITIALIZER;
 // order would leave the *last* albums in RAM and push the first ones back to
 // the card, which is exactly backwards. In this mode the cache fills and then
 // stops; the pass's own reads are already fast, so nothing is lost.
-static volatile bool ram_fill_only;
+static _Thread_local bool ram_fill_only;
 
 // Caller holds ram_lock. Frees the least recently used entry.
 static void ram_evict_oldest(void) {
@@ -2256,7 +2450,7 @@ static cover_build_t thumb_load_uncached(const char *path, bool is_dir, int size
 // track of its album, which is the file an album row names; everything else
 // (a directory, a picture, an audiobook) is used as given.
 static const char *thumb_source_path(const char *path, bool is_dir, char *buf, size_t size) {
-	if (!is_dir && path && library_album_art_path(path, buf, size)) {
+	if (!is_dir && path && library_album_art_path(path, buf, size, NULL, NULL)) {
 		return buf;
 	}
 	return path;
@@ -2320,7 +2514,21 @@ bool cover_thumb_load_fit(const char *path, bool is_dir, int size, bool fit_cove
 	// Directories, pictures and anything the index does not know are used as
 	// given.
 	char source[1024];
-	const char *from = thumb_source_path(path, is_dir, source, sizeof(source));
+	uint64_t packed = 0;
+	const char *from;
+	if (!is_dir && !fit_cover && size == 36) {
+		packed = artwork_key(path, size, size, true, source);
+		from = source;
+		if (packed && ram_get(packed, out))
+			return true;
+		art_result_t hit = artcache_load(packed, size, size, true, out);
+		if (hit == ART_HIT)
+			ram_put(packed, out);
+		if (hit != ART_MISS)
+			return hit == ART_HIT;
+	} else {
+		from = thumb_source_path(path, is_dir, source, sizeof(source));
+	}
 
 	char key[32];
 	uint64_t value = 0;
@@ -2341,6 +2549,8 @@ bool cover_thumb_load_fit(const char *path, bool is_dir, int size, bool fit_cove
 	if (cacheable) {
 		bool has_image = false;
 		if (thumb_db_load(key, out, &has_image)) {
+			if (packed)
+				artcache_store(packed, true, has_image ? out : NULL, NULL);
 			if (has_image && !fit_cover) {
 				ram_put(value, out);
 			}
@@ -2359,7 +2569,10 @@ bool cover_thumb_load_fit(const char *path, bool is_dir, int size, bool fit_cove
 	// size and mtime, so nothing would ever invalidate the entry. Storing a
 	// failure would leave that track without a cover for good.
 	if (cacheable && built != COVER_BUILD_FAILED) {
-		thumb_db_store(key, out, built == COVER_BUILD_OK);
+		if (packed)
+			artcache_store(packed, true, built == COVER_BUILD_OK ? out : NULL, NULL);
+		else
+			thumb_db_store(key, out, built == COVER_BUILD_OK);
 		if (built == COVER_BUILD_OK && !fit_cover) {
 			ram_put(value, out);
 		}
@@ -2374,8 +2587,7 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 
 // Resolve and stat once per request, using the same key for lookup and fill.
 static bool player_cache_key(const char *path, int w, int h, char key[32], uint64_t *value) {
-	char source[1024];
-	const char *from = thumb_source_path(path, false, source, sizeof(source));
+	const char *from = path;
 	if (w == h)
 		return thumb_key(key, 32, value, from, w, false, true);
 	// Bound portrait entries to the V1 panel. Negative box numbers are
@@ -2393,15 +2605,21 @@ static bool player_cache_key(const char *path, int w, int h, char key[32], uint6
 
 int cover_thumb_size(void) { return bp_pick(36, 72); }
 
-// The square the player draws its sleeve in. Zero until the player has been
-// laid out, or when the arrangement draws a rectangle.
-static int player_cover_size;
+// Width and height are published together to the scan thread.
+static _Atomic unsigned player_dimensions;
 
-void cover_set_player_cover_size(int size) { player_cover_size = size > 0 ? size : 0; }
+void cover_set_player_dimensions(int w, int h) {
+	player_dimensions = ((unsigned)w << 16) | (unsigned)h;
+}
+
+void cover_warm_path(const char *path, int w, int h) {
+	char source[1024];
+	artcache_warm(artwork_key(path, w, h, false, source), w, h);
+}
 
 // How many album paths are held at once while walking the index. Only the
 // working set of one query, not of the library.
-#define PRECACHE_WINDOW 16
+#define PRECACHE_WINDOW 32
 
 // How many entries one transaction covers. The pass writes one row per album;
 // committing each would be a journal round-trip on the card every time.
@@ -2495,24 +2713,65 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 				break;
 			}
 
-			// Exactly what the list's worker asks for, so a hit here is a hit
-			// there: same path, same size, same key.
-			cover_image_t image;
-			if (cover_thumb_load(batch.paths[i], false, cover_thumb_size(), &image)) {
-				made++;
-			}
-			cover_free(&image);
-
-			// The player's sleeve, so a track change reads instead of decoding.
-			// A second picture rather than a free one: the two sizes can land on
-			// different JPEG scales, so neither can be derived from the other by
-			// the cache.
-			if (player_cover_size > 0) {
-				cover_image_t art;
-				if (cover_thumb_load_fit(batch.paths[i], false, player_cover_size, true, &art)) {
-					sleeves++;
+			const char *path = batch.paths[i];
+			unsigned dims = player_dimensions;
+			int w = dims >> 16, h = dims & 65535;
+			int side = cover_thumb_size();
+			struct stat st;
+			if (stat(path, &st) == 0) {
+				uint64_t small = artcache_key(path, st.st_size, st.st_mtime, side, side, true);
+				uint64_t big = artcache_key(path, st.st_size, st.st_mtime, w, h, false);
+				cover_image_t images[2] = {0};
+				image_request_t reqs[2] = {0};
+				uint64_t keys[2];
+				bool thumbs[2];
+				int n = 0;
+				for (int j = 0; j < 2; ++j) {
+					uint64_t key = j ? big : small;
+					if (!key)
+						continue;
+					cover_image_t hit = {0};
+					art_result_t state = artcache_load(key, j ? w : side, j ? h : side, !j, &hit);
+					if (state == ART_HIT) {
+						if (!j)
+							ram_put(key, &hit);
+						cover_free(&hit);
+					} else if (state == ART_MISS) {
+						keys[n] = key;
+						thumbs[n] = !j;
+						reqs[n++] = (image_request_t){.w = j ? w : side, .h = j ? h : side,
+							.fit = j ? COVER_FIT_COVER : COVER_FIT_CONTAIN};
+					}
 				}
-				cover_free(&art);
+				if (n && i + 1 < batch.count) {
+					int fd = open(batch.paths[i + 1], O_RDONLY | O_CLOEXEC);
+					if (fd >= 0) {
+						posix_fadvise(fd, 0, 32768, POSIX_FADV_WILLNEED);
+						close(fd);
+					}
+				}
+				if (n) {
+					cover_build_t result = build_from_sources(path, false, reqs, n, images, NULL);
+					for (int j = 0; j < n; ++j) {
+						if (images[j].pixels) {
+							artcache_store(keys[j], thumbs[j], &images[j], path);
+							if (thumbs[j]) {
+								ram_put(keys[j], &images[j]);
+								made++;
+							} else {
+								sleeves++;
+							}
+						} else if (result == COVER_BUILD_NONE) {
+							artcache_store(keys[j], thumbs[j], NULL, path);
+						}
+						cover_free(&images[j]);
+					}
+				}
+				if (!small) {
+					cover_image_t image;
+					cover_thumb_load(path, false, side, &image);
+					cover_free(&image);
+				}
 			}
 
 			done++;
@@ -2521,6 +2780,7 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 			}
 
 			if (done % PRECACHE_COMMIT_EVERY == 0) {
+				artcache_batch_flush();
 				thumb_db_batch(false);
 				thumb_db_batch(true);
 			}
@@ -2530,6 +2790,8 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 	}
 
 	thumb_db_batch(false);
+	if (done % PRECACHE_COMMIT_EVERY)
+		artcache_batch_flush();
 
 	free(batch.paths);
 	library_index_close(ix);

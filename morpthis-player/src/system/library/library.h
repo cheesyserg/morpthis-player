@@ -1,6 +1,7 @@
 #ifndef LIBRARY_H
 #define LIBRARY_H
 
+#include <sys/types.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -373,7 +374,8 @@ bool library_album_artist(const char *album, char *out, size_t size);
 //
 // False when the path is not a track in the index, or carries no album -- the
 // caller then uses the path it was given.
-bool library_album_art_path(const char *track_path, char *out, size_t size);
+bool library_art_range(const char *path, off_t *offset, size_t *length, bool save);
+bool library_album_art_path(const char *track_path, char *out, size_t size, int64_t *bytes, int64_t *mtime);
 
 // --- Audio quality ---
 //

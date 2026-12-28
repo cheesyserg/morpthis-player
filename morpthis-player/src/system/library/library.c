@@ -53,6 +53,7 @@
 #define FORMAT_APE 9
 
 static const char *const SCHEMA[] = {
+	"CREATE TABLE IF NOT EXISTS ART_RANGE(path TEXT COLLATE NOCASE PRIMARY KEY, size INT, mtime INT, start INT, bytes INT)",
 	"CREATE TABLE IF NOT EXISTS MEDIA_TABLE(id INT,path TEXT COLLATE NOCASE,name TEXT COLLATE NOCASE,"
 	"album TEXT COLLATE NOCASE,artist TEXT COLLATE NOCASE,genre TEXT COLLATE NOCASE,year INT,dis_id INT,ck_id INT,"
 	"has_child_file INT,begin_time INT,end_time INT,cue_id INT,character TEXT COLLATE NOCASE,size INT,"
@@ -1645,7 +1646,34 @@ bool library_album_artist(const char *album, char *out, size_t size) {
 	return found;
 }
 
-bool library_album_art_path(const char *track_path, char *out, size_t size) {
+// Record offsets lazily during the scan's artwork pass. An updated media
+// row automatically invalidates the range without changing the stock schema.
+bool library_art_range(const char *path, off_t *offset, size_t *length, bool save) {
+	const char *sql = save ?
+		"INSERT OR REPLACE INTO ART_RANGE SELECT path,size,mtime,?2,?3 FROM MEDIA_TABLE WHERE path=?1" :
+		"SELECT r.start,r.bytes FROM ART_RANGE r JOIN MEDIA_TABLE m ON m.path=r.path"
+		" WHERE r.path=?1 AND r.size=m.size AND r.mtime=m.mtime";
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *stmt = NULL;
+	bool ok = false;
+	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(stmt, 1, path, -1, SQLITE_STATIC);
+		if (save) {
+			sqlite3_bind_int64(stmt, 2, *offset);
+			sqlite3_bind_int64(stmt, 3, *length);
+			ok = sqlite3_step(stmt) == SQLITE_DONE;
+		} else if (sqlite3_step(stmt) == SQLITE_ROW) {
+			*offset = sqlite3_column_int64(stmt, 0);
+			*length = sqlite3_column_int64(stmt, 1);
+			ok = true;
+		}
+		sqlite3_finalize(stmt);
+	}
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool library_album_art_path(const char *track_path, char *out, size_t size, int64_t *bytes, int64_t *mtime) {
 	if (!out || size == 0) {
 		return false;
 	}
@@ -1660,17 +1688,20 @@ bool library_album_art_path(const char *track_path, char *out, size_t size) {
 	bool found = false;
 	sqlite3_stmt *stmt = NULL;
 	if (db && sqlite3_prepare_v2(db,
-								 "SELECT (SELECT p.path FROM MEDIA_TABLE p"
-								 " WHERE p.album = m.album"
-								 " AND COALESCE(p.album_key, '') = COALESCE(m.album_key, '')"
-								 " ORDER BY COALESCE(p.disc,1), p.dis_id LIMIT 1)"
-								 " FROM MEDIA_TABLE m WHERE m.path = ?1 AND m.album <> '' LIMIT 1",
+								 "SELECT p.path,p.size,p.mtime FROM MEDIA_TABLE p WHERE p.rowid=("
+								 " SELECT a.rowid FROM MEDIA_TABLE m JOIN MEDIA_TABLE a ON a.album=m.album"
+								 " AND COALESCE(a.album_key,'')=COALESCE(m.album_key,'')"
+								 " WHERE m.path=?1 AND m.album<>'' ORDER BY COALESCE(a.disc,1),a.dis_id LIMIT 1)",
 								 -1, &stmt, NULL) == SQLITE_OK) {
 		sqlite3_bind_text(stmt, 1, track_path, -1, SQLITE_TRANSIENT);
 		if (sqlite3_step(stmt) == SQLITE_ROW) {
 			const unsigned char *path = sqlite3_column_text(stmt, 0);
 			if (path && path[0]) {
 				snprintf(out, size, "%s", (const char *)path);
+				if (bytes)
+					*bytes = sqlite3_column_int64(stmt, 1);
+				if (mtime)
+					*mtime = sqlite3_column_int64(stmt, 2);
 				found = true;
 			}
 		}

@@ -142,6 +142,24 @@ Each run uses temporary settings and a fresh thumbnail database. With no tracks 
 
 The demo measures elapsed time from paused track restore until the UI accepts artwork or a placeholder. Panel scanout happens separately. The host CPU and filesystem differ from the V1. On the device, enable logging and compare the `cover:` decode, request-to-UI and artwork change timings to separate slow image processing from the cost of drawing the frame.
 
+### Artwork cache and regression tests
+
+The first setup starts a scan when the card has an empty library. After setup, tap **OK** on the dots page to enter the player while the scan continues. A full scan builds artwork for the selected layout. Opening another layout fills its own sizes on demand.
+
+The card's `.local/covers/xx/` directories hold raw, display-sized RGB565 sleeves. The binary `covers.idx` records keys, dimensions, album lookups, checksums and missing images. The packed `covers.thm` contains V1 list thumbnails. Each 32-thumbnail block occupies 81 KiB at 36×36. The first 19 blocks can be preloaded, with a 4 MiB ceiling for the block cache. The player keeps up to ten additional sleeves and trims to four after five seconds. Writes to the new artwork cache reserve 512 MiB of free space. The older SQLite database remains available for metadata and existing thumbnails.
+
+Set `player_tint_backdrop=1` in the `[screen]` section to replace the standard blur with a dithered gradient derived from the sleeve. Immersive keeps its frosted controls. The default is off.
+
+Run the following from the same build directory. The first test creates a temporary 35-album library, restarts the player and checks recovery from corrupted artwork. The second checks portable keys, packed reads, checksums and RAM eviction.
+
+```sh
+python3 tools/test_cover_cache.py
+gcc -g -Wall -fsanitize=address,undefined -no-pie -I. -Ilvgl \
+    -DHOST_BUILD=1 -DLV_CONF_INCLUDE_SIMPLE=1 tests/test_artcache.c \
+    src/gui/nowplaying/artcache.c -lpthread -o build_host/test_artcache
+build_host/test_artcache
+```
+
 ## Project files and documentation
 
 - `morpthis-player/` — player sources, LVGL configuration, launcher and build system.

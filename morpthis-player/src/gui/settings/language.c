@@ -1,3 +1,4 @@
+#include "src/gui/library/libraryscan.h"
 #include "language.h"
 
 #include "src/gui/board_profile.h"
@@ -162,6 +163,8 @@ static void confirm_cb(lv_event_t *e) {
 	// run cannot work out for itself.
 	if (timeset_needed()) {
 		timeset_show();
+	} else {
+		libraryscan_after_setup();
 	}
 }
 

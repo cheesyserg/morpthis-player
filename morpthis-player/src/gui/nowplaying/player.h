@@ -13,6 +13,8 @@ bool player_artwork_pending(void);
 #endif
 
 void player_init(gui_config_t *cfg);
+void player_prime_cover(const char *path);
+void player_collect_boot_cover(void);
 
 // Start playing the given file and switch its now-playing info in the UI.
 // Does not bring the player up; call player_sheet_open() separately.

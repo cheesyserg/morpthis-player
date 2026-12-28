@@ -1,4 +1,5 @@
 #include "albumart.h"
+#include "library.h"
 
 #include "src/system/library/cue.h"
 #include "src/system/decode/decode.h"
@@ -910,6 +911,34 @@ bool albumart_load_for_file(const char *filepath, albumart_t *out) {
 	return false;
 }
 
+static bool sidecar_path(const char *filepath, char *out, size_t size) {
+	// A cover image file sitting next to the track.
+	char dirpath[1024];
+	strncpy(dirpath, filepath, sizeof(dirpath) - 1);
+	dirpath[sizeof(dirpath) - 1] = '\0';
+
+	char *slash = strrchr(dirpath, '/');
+	const char *filename = slash ? slash + 1 : dirpath;
+
+	char stem[256] = {0};
+	const char *dot = strrchr(filename, '.');
+	size_t stem_len = dot ? (size_t)(dot - filename) : strlen(filename);
+	if (stem_len < sizeof(stem)) {
+		memcpy(stem, filename, stem_len);
+		stem[stem_len] = '\0';
+	}
+
+	if (slash) {
+		*slash = '\0';
+	} else {
+		strncpy(dirpath, ".", sizeof(dirpath) - 1);
+	}
+	if (dirpath[0] == '\0')
+		strncpy(dirpath, "/", sizeof(dirpath) - 1);
+
+	return find_cover_file(dirpath, stem, out, size);
+}
+
 bool albumart_load_candidate(const char *filepath, int index, albumart_t *out) {
 	memset(out, 0, sizeof(*out));
 
@@ -945,33 +974,147 @@ bool albumart_load_candidate(const char *filepath, int index, albumart_t *out) {
 		return read_embedded(filepath, out);
 	}
 
-	// A cover image file sitting next to the track.
-	char dirpath[1024];
-	strncpy(dirpath, filepath, sizeof(dirpath) - 1);
-	dirpath[sizeof(dirpath) - 1] = '\0';
-
-	char *slash = strrchr(dirpath, '/');
-	const char *filename = slash ? slash + 1 : dirpath;
-
-	char stem[256] = {0};
-	const char *dot = strrchr(filename, '.');
-	size_t stem_len = dot ? (size_t)(dot - filename) : strlen(filename);
-	if (stem_len < sizeof(stem)) {
-		memcpy(stem, filename, stem_len);
-		stem[stem_len] = '\0';
-	}
-
-	if (slash) {
-		*slash = '\0';
-	} else {
-		strncpy(dirpath, ".", sizeof(dirpath) - 1);
-	}
-	if (dirpath[0] == '\0')
-		strncpy(dirpath, "/", sizeof(dirpath) - 1);
-
 	char cover_path[1300];
-	if (find_cover_file(dirpath, stem, cover_path, sizeof(cover_path)))
-		return read_whole_file(cover_path, out);
+	return sidecar_path(filepath, cover_path, sizeof(cover_path)) && read_whole_file(cover_path, out);
+}
 
+
+// Locate ordinary contiguous image payloads without reading the tag into
+// memory. Unusual encodings still go through the original metadata readers.
+#define STREAM_MAX (48u << 20)
+
+static bool at(FILE *f, off_t pos, void *data, size_t n) {
+	return pos >= 0 && !fseeko(f, pos, SEEK_SET) && fread(data, 1, n, f) == n;
+}
+
+static bool locate_picture(FILE *f, off_t file_size, off_t *offset, size_t *length) {
+	uint8_t buf[2048];
+	if (!at(f, 0, buf, 12))
+		return false;
+	off_t base = 0;
+	if (!memcmp(buf, "RIFF", 4) || !memcmp(buf, "FORM", 4)) {
+		bool le = buf[0] == 'R';
+		for (off_t p = 12; p + 8 <= file_size && at(f, p, buf, 8); ) {
+			if (!memcmp(buf, "id3 ", 4) || !memcmp(buf, "ID3 ", 4)) {
+				base = p + 8;
+				break;
+			}
+			uint32_t n = le ? ((uint32_t)buf[7] << 24 | buf[6] << 16 | buf[5] << 8 | buf[4]) : be32(buf + 4);
+			p += 8LL + n + (n & 1);
+		}
+		if (!base || !at(f, base, buf, 10))
+			return false;
+	}
+	bool flac = !memcmp(buf, "fLaC", 4);
+	bool id3 = !memcmp(buf, "ID3", 3) && (buf[3] == 3 || buf[3] == 4) && !(buf[5] & 0xc0);
+	if (!flac && !id3)
+		return false;
+	int version = buf[3];
+	off_t end = flac ? file_size : base + 10 + syncsafe32(buf + 6);
+	if (end > file_size)
+		return false;
+	off_t pos = base + (flac ? 4 : 10);
+	int head = flac ? 4 : 10;
+	for (int i = 0; i < 4096 && pos + head <= end && at(f, pos, buf, head); ++i) {
+		bool last = flac && (buf[0] & 128);
+		bool picture = flac ? (buf[0] & 127) == 6 : !memcmp(buf, "APIC", 4) && !buf[9];
+		uint32_t len = flac ? be32(buf) & 0xffffff : version == 4 ? syncsafe32(buf + 4) : be32(buf + 4);
+		pos += head;
+		if (!len || len > end - pos)
+			break;
+		size_t n = len < sizeof(buf) ? len : sizeof(buf);
+		if (picture && n > 16 && at(f, pos, buf, n)) {
+			size_t start;
+			uint32_t bytes, type;
+			if (flac) {
+				type = be32(buf);
+				start = 4;
+				for (int j = 0; j < 2; ++j) {
+					if (start + 4 > n || be32(buf + start) > n - start - 4)
+						return false;
+					start += 4 + be32(buf + start);
+				}
+				if (start + 20 > n)
+					return false;
+				bytes = be32(buf + start + 16);
+				start += 20;
+			} else {
+				start = skip_encoded_string(buf, n, 1, 0);
+				if (start >= n)
+					return false;
+				type = buf[start];
+				start = skip_encoded_string(buf, n, start + 1, buf[0]);
+				bytes = len - start;
+			}
+			if (bytes <= len - start && bytes <= STREAM_MAX && bytes >= 12 &&
+				is_supported_image(buf + start, n - start)) {
+				*offset = pos + start;
+				*length = bytes;
+				if (type == PIC_TYPE_FRONT_COVER)
+					return true;
+			}
+		}
+		if (last)
+			break;
+		pos += len;
+	}
+	return *length > 0;
+}
+
+bool albumart_open_range(const char *path, int candidate, art_input_t *in, off_t offset, size_t length) {
+	char folder[1300];
+	bool direct = has_extension(path, ".jpg") || has_extension(path, ".jpeg") || has_extension(path, ".png");
+	if (candidate == 1) {
+		if (direct || !sidecar_path(path, folder, sizeof(folder)))
+			return false;
+		path = folder;
+		direct = true;
+	}
+	bool indexed = !direct && length > 0;
+	if (!indexed) {
+		offset = 0;
+		length = 0;
+	}
+	FILE *file = fopen(path, "rb");
+	if (!file)
+		return false;
+	char *buffer = malloc(32768);
+	if (buffer)
+		setvbuf(file, buffer, _IOFBF, 32768);
+	if (!indexed) {
+		struct stat st;
+		if (fstat(fileno(file), &st) || st.st_size < 12)
+			goto fail;
+		if (direct) {
+			if (st.st_size > STREAM_MAX)
+				goto fail;
+			length = st.st_size;
+		} else if (has_extension(path, ".mp4") || has_extension(path, ".m4a") || has_extension(path, ".m4b")) {
+			mp4_file_t *m = mp4_open(path);
+			uint64_t start = 0;
+			uint32_t bytes = 0;
+			bool png = false;
+			bool ok = m && mp4_cover_art(m, &start, &bytes, &png);
+			if (m)
+				mp4_close(m);
+			if (!ok || start > (uint64_t)st.st_size || bytes > st.st_size - start)
+				goto fail;
+			offset = start;
+			length = bytes;
+		} else if (!locate_picture(file, st.st_size, &offset, &length)) {
+			goto fail;
+		}
+	}
+	uint8_t sig[12];
+	if (length < 12 || length > STREAM_MAX || offset < 0 || offset > INT64_MAX - STREAM_MAX ||
+		!at(file, offset, sig, sizeof(sig)) || !is_supported_image(sig, sizeof(sig)))
+		goto fail;
+	if (!indexed && !direct)
+		library_art_range(path, &offset, &length, true);
+	*in = (art_input_t){.file = file, .buffer = buffer, .size = length, .start = offset, .pos = sizeof(sig)};
+	return true;
+fail:
+	fclose(file);
+	free(buffer);
 	return false;
 }

@@ -1,4 +1,8 @@
 #include "coverloader.h"
+#include "artcache.h"
+#include <stdatomic.h>
+#include <sys/resource.h>
+#include <time.h>
 #include "src/gui/shell/gui.h"
 
 #include <pthread.h>
@@ -20,11 +24,12 @@ typedef struct {
 	bool pending;		 // asked for, not started
 	bool running;		 // the worker is on it now
 
-	bool done;	// a result is waiting to be collected
+	_Atomic bool done;	// a result is waiting to be collected
 	bool found; // ... and whether that result is a picture or "no artwork"
 	cover_image_t image;
 } slot_t;
 
+static uint64_t sequence, order[COVERLOADER_SLOTS];
 static slot_t slots[COVERLOADER_SLOTS];
 
 // One file, two pictures out of a single decode: the player's cover and its
@@ -40,7 +45,7 @@ typedef struct {
 	bool pending;
 	bool running;
 
-	bool done;
+	_Atomic bool done;
 	bool found;
 	cover_image_t first;
 	cover_image_t second;
@@ -70,7 +75,10 @@ static bool load_framed(const char *path, int w, int h, cover_image_t *first_out
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wakeup = PTHREAD_COND_INITIALIZER;
-static bool started;
+static bool started, dedicated;
+static pthread_cond_t player_wakeup = PTHREAD_COND_INITIALIZER;
+static char warm[2][512];
+static int warm_count;
 
 // ---------------------------------------------------------------------------
 // Pixels the interface thread has finished with.
@@ -134,12 +142,11 @@ void coverloader_retire(uint8_t *first, uint8_t *second) {
 
 // Picks up the next slot waiting to be decoded. Called with the lock held.
 static int next_pending(void) {
-	for (int i = 0; i < COVERLOADER_SLOTS; i++) {
-		if (slots[i].pending && !slots[i].running) {
-			return i;
-		}
-	}
-	return -1;
+	int newest = -1;
+	for (int i = 0; i < COVERLOADER_SLOTS; i++)
+		if (slots[i].pending && !slots[i].running && (newest < 0 || order[i] > order[newest]))
+			newest = i;
+	return newest;
 }
 
 // Runs one dual job. Called with the lock held; drops it for the decode and
@@ -195,12 +202,43 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 		gui_post(ready, NULL);
 }
 
+// A large, already-running list decode cannot hold up a station icon
+// or a track change. Retain the shared-worker path on thread exhaustion.
+static void *player_worker(void *unused) {
+	(void)unused;
+	thread_signal_stack();
+	bool first = true;
+	for (;;) {
+		pthread_mutex_lock(&lock);
+		while (!player_job.pending)
+			pthread_cond_wait(&player_wakeup, &lock);
+		run_dual_job(&player_job, NULL);
+		if (first) {
+			setpriority(PRIO_PROCESS, 0, 15);
+			first = false;
+		}
+	}
+	return NULL;
+}
+
+void coverloader_warm(const char *prev, const char *next) {
+	pthread_mutex_lock(&lock);
+	warm_count = 0;
+	if (prev && *prev)
+		snprintf(warm[warm_count++], sizeof(warm[0]), "%s", prev);
+	if (next && *next)
+		snprintf(warm[warm_count++], sizeof(warm[0]), "%s", next);
+	pthread_cond_signal(&wakeup);
+	pthread_mutex_unlock(&lock);
+}
+
 static void *worker(void *arg) {
 	(void)arg;
 
 	// One core, so it stays below the interface -- but how far below depends on
 	// whether anybody is looking. See the note above the loop.
 	thread_be_low_priority("coverloader");
+	artcache_preload();
 
 	for (;;) {
 		// Whatever the interface thread has finished with goes first, and off
@@ -224,15 +262,15 @@ static void *worker(void *arg) {
 
 		pthread_mutex_lock(&lock);
 
-		while (next_pending() < 0 &&
-			   !(player_job.pending && !player_job.running) && !(saver_job.pending && !saver_job.running) &&
+		while (!retired_count && !warm_count && next_pending() < 0 &&
+			   !(!dedicated && player_job.pending && !player_job.running) && !(saver_job.pending && !saver_job.running) &&
 			   !(frame_job.pending && !frame_job.running)) {
 			pthread_cond_wait(&wakeup, &lock);
 		}
 
 		// The player's artwork is the picture the user is actually looking
 		// at; it goes before any list thumbnail.
-		if (player_job.pending && !player_job.running) {
+		if (!dedicated && player_job.pending && !player_job.running) {
 			run_dual_job(&player_job, NULL); // returns unlocked
 			continue;
 		}
@@ -255,9 +293,13 @@ static void *worker(void *arg) {
 			continue;
 		}
 		if (index < 0) {
-			// Cannot happen while the lock is held from the wait above, but a
-			// negative index here would index before the array.
+			char path[512] = {0};
+			int w = player_job.first_w, h = player_job.first_h;
+			if (warm_count)
+				memcpy(path, warm[--warm_count], sizeof(path));
 			pthread_mutex_unlock(&lock);
+			if (path[0] && power_screen_is_on())
+				cover_warm_path(path, w, h);
 			continue;
 		}
 
@@ -308,15 +350,20 @@ void coverloader_start(void) {
 		return;
 	}
 	started = true;
-	pthread_mutex_unlock(&lock);
 
 	pthread_t thread;
+	if (pthread_create(&thread, NULL, player_worker, NULL) == 0) {
+		pthread_detach(thread);
+		dedicated = true;
+	}
 	if (pthread_create(&thread, NULL, worker, NULL) != 0) {
 		fprintf(stderr, "coverloader: could not start the worker; artwork will not load\n");
-		started = false;
+		started = dedicated;
+		pthread_mutex_unlock(&lock);
 		return;
 	}
 	pthread_detach(thread);
+	pthread_mutex_unlock(&lock);
 }
 
 // Drops whatever the slot is holding. Called with the lock held.
@@ -343,6 +390,7 @@ void coverloader_request(int slot_index, const char *path, int size) {
 	discard(slot);
 
 	snprintf(slot->path, sizeof(slot->path), "%s", path);
+	order[slot_index] = ++sequence;
 	slot->size = size;
 	slot->pending = true;
 
@@ -363,6 +411,7 @@ void coverloader_release(int slot_index) {
 void coverloader_release_player(void) {
 	pthread_mutex_lock(&lock);
 	dual_discard(&player_job);
+	warm_count = 0;
 	pthread_mutex_unlock(&lock);
 }
 
@@ -384,9 +433,10 @@ bool coverloader_take(int slot_index, cover_image_t *out, bool *finished) {
 		return false;
 	}
 
-	pthread_mutex_lock(&lock);
 	slot_t *slot = &slots[slot_index];
-
+	if (!atomic_load_explicit(&slot->done, memory_order_relaxed))
+		return false;
+	pthread_mutex_lock(&lock);
 	if (!slot->done) {
 		pthread_mutex_unlock(&lock);
 		return false;
@@ -446,8 +496,9 @@ static void dual_request(dual_job_t *job, const char *path, int first_w, int fir
 	job->second_w = second_w;
 	job->second_h = second_h;
 	job->pending = true;
-
-	pthread_cond_signal(&wakeup);
+	if (job == &player_job)
+		warm_count = 0;
+	pthread_cond_signal(job == &player_job && dedicated ? &player_wakeup : &wakeup);
 	pthread_mutex_unlock(&lock);
 }
 
@@ -455,7 +506,7 @@ static bool dual_take(dual_job_t *job, cover_image_t *first, cover_image_t *seco
 	if (finished) {
 		*finished = false;
 	}
-	if (!first || !second) {
+	if (!first || !second || !atomic_load_explicit(&job->done, memory_order_relaxed)) {
 		return false;
 	}
 

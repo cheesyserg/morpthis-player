@@ -99,6 +99,8 @@ static bool restore_saved_track(void) {
 		return false;
 	}
 
+	player_prime_cover(saved_track);
+
 	// The queue is saved next to the track, so a library list or a shuffled
 	// order comes back as the queue the user left behind rather than as a
 	// folder queue built out of the remembered file.
@@ -3312,7 +3314,13 @@ int main(int argc, char **argv) {
 		// database and with no message. The thumbnail cache falls back the
 		// same way.
 		const char *db_root = gui_cfg.sd_root_path;
-		if (!storage_sd_writable()) {
+		// A demo owns its temporary card. The host storage probe checks
+		// the device mount, which would share /tmp/.local across runs.
+		if (!storage_sd_writable()
+#ifdef HOST_BUILD
+			&& !demo
+#endif
+		) {
 			db_root = "/tmp";
 			mkdir("/tmp/.local", 0755);
 			fprintf(stderr, "main: the card is read-only, so the databases live in /tmp for this session\n");
@@ -3554,6 +3562,7 @@ int main(int argc, char **argv) {
 	// nothing wakes it while the queue is empty. With no descriptor (eventfd
 	// not opened) poll() on a negative fd is exactly a timed sleep, and the
 	// bridge timer polls fast in that case.
+	player_collect_boot_cover();
 	watchdog_start();
 
 	printf("Entering main event loop...\n");

@@ -20,6 +20,7 @@
 #define JPEG_POOL_BYTES 8192
 
 typedef struct {
+	art_input_t *input;
 	const uint8_t *data;
 	size_t size;
 	size_t pos;
@@ -37,9 +38,8 @@ static size_t in_func(JDEC *jd, uint8_t *buf, size_t len) {
 	if (len > remaining) {
 		len = remaining;
 	}
-	if (buf) {
-		memcpy(buf, io->data + io->pos, len);
-	}
+	if (buf && !art_read(io->input, io->data, io->pos, buf, len))
+		return 0;
 	io->pos += len;
 	return len;
 }
@@ -85,7 +85,11 @@ static int out_func(JDEC *jd, void *bitmap, JRECT *rect) {
 	return 1; // keep going
 }
 
-uint8_t *jpeg_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h,
+uint8_t *jpeg_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h, int *src_w, int *src_h) {
+	return jpeg_scaled_decode_input(NULL, data, size, min_box, out_w, out_h, src_w, src_h);
+}
+
+uint8_t *jpeg_scaled_decode_input(art_input_t *input, const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h,
 							int *src_w, int *src_h) {
 	if (!data || size == 0 || !out_w || !out_h) {
 		return NULL;
@@ -96,7 +100,7 @@ uint8_t *jpeg_scaled_decode(const uint8_t *data, size_t size, int min_box, int *
 		return NULL;
 	}
 
-	jpeg_io_t io = {.data = data, .size = size};
+	jpeg_io_t io = {.input = input, .data = data, .size = size};
 
 	JDEC jd;
 	if (mp_jd_prepare(&jd, in_func, pool, JPEG_POOL_BYTES, &io) != JDR_OK) {
@@ -136,6 +140,14 @@ uint8_t *jpeg_scaled_decode(const uint8_t *data, size_t size, int min_box, int *
 		scale++;
 	}
 
+	// Also bound very wide panoramas, including on 32-bit targets.
+	size_t limit = (8u << 20) - (input ? 0 : size < (6u << 20) ? size : (6u << 20));
+	while (scale < 3 && (uint64_t)(jd.width >> scale) * (jd.height >> scale) * 3 > limit)
+		scale++;
+	if ((uint64_t)(jd.width >> scale) * (jd.height >> scale) * 3 > limit) {
+		free(pool);
+		return NULL;
+	}
 	io.out_w = jd.width >> scale;
 	io.out_h = jd.height >> scale;
 	if (io.out_w < 1 || io.out_h < 1) {

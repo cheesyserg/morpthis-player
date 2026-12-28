@@ -252,7 +252,11 @@ static void process_scanline(png_stream_t *s, uint8_t filter, uint8_t *data) {
 	}
 }
 
-uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h, int *src_w,
+uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h, int *src_w, int *src_h) {
+	return png_scaled_decode_input(NULL, data, size, min_box, out_w, out_h, src_w, src_h);
+}
+
+uint8_t *png_scaled_decode_input(art_input_t *input, const uint8_t *data, size_t size, int min_box, int *out_w, int *out_h, int *src_w,
 						   int *src_h) {
 	static const uint8_t magic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 	if (!data || size < 45 || memcmp(data, magic, 8) != 0 || !out_w || !out_h) {
@@ -267,30 +271,36 @@ uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *o
 	// The IDAT chunks themselves are walked lazily during the inflate below.
 	// Writers emit them in slices of a few kilobytes, so one large image can carry
 	// hundreds; there is no fixed bound on how many.
+	uint8_t palette[768], header[8], ihdr[13];
 	size_t pos = 8;
 	bool have_ihdr = false;
 	bool have_idat = false;
 
 	while (pos + 8 <= size) {
-		uint32_t len = be32(data + pos);
-		const uint8_t *type = data + pos + 4;
+		if (!art_read(input, data, pos, header, 8))
+			return NULL;
+		uint32_t len = be32(header);
+		const uint8_t *type = header + 4;
 		size_t body = pos + 8;
-		if (body + len > size) {
-			break;
-		}
-
+		if (len > size - body)
+			return NULL;
 		if (memcmp(type, "IHDR", 4) == 0 && len >= 13) {
-			info.width = (int)be32(data + body);
-			info.height = (int)be32(data + body + 4);
-			info.bit_depth = data[body + 8];
-			info.color_type = data[body + 9];
-			info.interlace = data[body + 12];
+			if (!art_read(input, data, body, ihdr, 13))
+				return NULL;
+			info.width = (int)be32(ihdr);
+			info.height = (int)be32(ihdr + 4);
+			info.bit_depth = ihdr[8];
+			info.color_type = ihdr[9];
+			info.interlace = ihdr[12];
 			have_ihdr = true;
 		} else if (memcmp(type, "PLTE", 4) == 0) {
-			info.palette = data + body;
+			if (len > sizeof(palette) || !art_read(input, data, body, palette, len))
+				return NULL;
+			info.palette = palette;
 			info.palette_entries = (int)(len / 3);
 		} else if (memcmp(type, "IDAT", 4) == 0) {
 			have_idat = true;
+			break;
 		} else if (memcmp(type, "IEND", 4) == 0) {
 			break;
 		}
@@ -338,6 +348,8 @@ uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *o
 	if (min_box < 1) {
 		min_box = 1;
 	}
+	if (info.width > 65535 || info.height > 65535)
+		return NULL;
 	int short_side = info.width < info.height ? info.width : info.height;
 	int k = short_side / min_box;
 	if (k < 1) {
@@ -353,6 +365,9 @@ uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *o
 		k++;
 	}
 
+	size_t limit = (8u << 20) - (input ? 0 : size < (6u << 20) ? size : (6u << 20));
+	while ((uint64_t)(info.width / k) * (info.height / k) * 3 > limit)
+		k++;
 	png_stream_t s;
 	memset(&s, 0, sizeof(s));
 	s.info = info;
@@ -379,6 +394,8 @@ uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *o
 
 		// The IDAT walk, restartable: `chunk_pos` is where the next chunk search
 		// resumes, so the inflate can be fed one chunk at a time.
+		uint8_t slice[8192];
+		size_t chunk_left = 0, chunk_data = 0;
 		size_t chunk_pos = 8;
 		const uint8_t *in = NULL;
 		size_t in_left = 0;
@@ -395,23 +412,28 @@ uint8_t *png_scaled_decode(const uint8_t *data, size_t size, int min_box, int *o
 			// Refill the input from the next IDAT chunk when drained.
 			if (in_left == 0 && !last_chunk) {
 				in = NULL;
-				while (chunk_pos + 8 <= size) {
-					uint32_t clen = be32(data + chunk_pos);
-					const uint8_t *ctype = data + chunk_pos + 4;
-					size_t cbody = chunk_pos + 8;
-					if (cbody + clen > size) {
+				while (!chunk_left && chunk_pos + 8 <= size) {
+					if (!art_read(input, data, chunk_pos, header, 8))
+						break;
+					uint32_t clen = be32(header);
+					chunk_data = chunk_pos + 8;
+					if (clen > size - chunk_data)
+						break;
+					chunk_pos = chunk_data + clen + 4;
+					if (!memcmp(header + 4, "IDAT", 4))
+						chunk_left = clen;
+					if (!memcmp(header + 4, "IEND", 4))
+						break;
+				}
+				if (chunk_left) {
+					in_left = chunk_left > sizeof(slice) ? sizeof(slice) : chunk_left;
+					if (!art_read(input, data, chunk_data, slice, in_left)) {
+						ok = false;
 						break;
 					}
-					chunk_pos = cbody + clen + 4;
-
-					if (memcmp(ctype, "IDAT", 4) == 0) {
-						in = data + cbody;
-						in_left = clen;
-						break;
-					}
-					if (memcmp(ctype, "IEND", 4) == 0) {
-						break;
-					}
+					in = slice;
+					chunk_left -= in_left;
+					chunk_data += in_left;
 				}
 				if (!in) {
 					last_chunk = true; // no more compressed input anywhere

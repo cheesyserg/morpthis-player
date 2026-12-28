@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "src/system/image/art_input.h"
+
+bool albumart_open_range(const char *path, int candidate, art_input_t *in, off_t offset, size_t length);
 
 // A cover image exactly as it is stored on disk / inside the tag: still
 // compressed (JPEG or PNG). Decoding it into pixels is the GUI's job (see

@@ -781,7 +781,7 @@ static void check_and_mount_existing_sd(storage_config_t *storage_cfg, const sys
 // bare "mmcblk" prefix, so one card produces TWO events (the disk and its
 // partition) and each half would otherwise run twice, the second call recording
 // the state the first had already cleared.
-static bool card_attached = true; // the card is mounted before this thread starts
+static _Atomic bool card_attached = true; // the card is mounted before this thread starts
 
 bool storage_card_attached(void) { return card_attached; }
 

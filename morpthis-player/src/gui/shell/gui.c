@@ -908,6 +908,7 @@ void gui_init(gui_config_t *cfg) {
 	// opens the clock, so only the first door is entered from here.
 	if (language_needed()) {
 		welcome_show_first_boot();
+		libraryscan_first_boot();
 	} else if (timeset_needed()) {
 		timeset_show();
 	}

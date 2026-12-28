@@ -1,3 +1,4 @@
+#include "src/gui/library/libraryscan.h"
 #include "timeset.h"
 
 #include <stdio.h>
@@ -530,6 +531,7 @@ static void confirm_cb(lv_event_t *e) {
 	int minute = (int)lv_roller_get_selected(roller_minute);
 
 	clock_set(year, month, day, hour, minute);
+	libraryscan_after_setup();
 	topbar_refresh_clock();
 
 	power_hold_screen_on(false);

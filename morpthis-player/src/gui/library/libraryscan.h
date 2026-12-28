@@ -10,6 +10,8 @@
 extern lv_obj_t *libraryscan_screen;
 
 void libraryscan_init(gui_config_t *cfg);
+void libraryscan_first_boot(void);
+void libraryscan_after_setup(void);
 
 // Opening the page starts a scan. Called by the switcher when the page is
 // loaded, so nothing else has to remember to kick it off.
