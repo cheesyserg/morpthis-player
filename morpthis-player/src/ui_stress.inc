@@ -3,10 +3,13 @@
 #include "src/gui/nowplaying/artcache.h"
 #include "src/system/library/library.h"
 #include <sys/resource.h>
+#include <utime.h>
 
 int medialist_stress_scroll(int row, void (*inspect)(const char *, const lv_image_dsc_t *));
 
 static enum { ST_SCAN, ST_SCROLL, ST_SKIP, ST_IDLE } stress_phase;
+static int stress_stop_at;
+static bool stress_scan_only;
 static int stress_fd, stress_albums, stress_tracks, stress_cycles, stress_cycle, stress_errors;
 static int stress_step_no, stress_rows, stress_covers, stress_scan;
 static uint32_t stress_due, stress_start, stress_art, stress_serial;
@@ -24,6 +27,11 @@ static bool stress_begin(int fd, char **args, const char *card) {
 		!getenv("MORPTHIS_STRESS_CARD") || strcmp(card, getenv("MORPTHIS_STRESS_CARD")))
 		return false;
 	stress_start = lv_tick_get();
+	stress_scan_only = getenv("MORPTHIS_SCAN_ONLY") != NULL;
+	if (stress_scan_only && getenv("MORPTHIS_STOP_AT"))
+		stress_stop_at = atoi(getenv("MORPTHIS_STOP_AT"));
+	if (stress_scan_only && getenv("MORPTHIS_REBUILD"))
+		return library_scan_rebuild(card);
 	return library_scan_start(card);
 }
 
@@ -100,19 +108,39 @@ static bool stress_step(uint32_t now) {
 	if (stress_phase == ST_SCAN) {
 		if (!stress_art && library_scan_artwork_state(NULL, NULL))
 			stress_art = now;
-		if (library_scan_running())
+		bool overlap = getenv("MORPTHIS_OVERLAP") && !stress_scan_only;
+		if (library_scan_running() && !(overlap && stress_art)) {
+			if (stress_stop_at && library_scan_found() >= stress_stop_at)
+				library_scan_stop();
 			return false;
+		}
 		int count = library_track_count();
-		dprintf(stress_fd, "STRESS full_scan=%d tracks=%d total=%ums before_art=%ums\n",
+		dprintf(stress_fd, "STRESS scan=%d tracks=%d total=%ums before_art=%ums\n",
 				stress_scan + 1, count, now - stress_start, stress_art ? stress_art - stress_start : 0);
+		if (stress_scan_only)
+			return true;
 		if (count != stress_albums * stress_tracks) {
 			stress_errors++;
 			return true;
 		}
-		if (!stress_scan++) {
-			stress_start = now;
+		if (!overlap && ++stress_scan < 4) {
+			// Force a reproducible 1% retag workload even on coarse FAT clocks.
+			if (stress_scan == 2) {
+				int n = (count + 99) / 100;
+				for (int i = 0; i < n; ++i) {
+					char file[1024];
+					snprintf(file, sizeof(file), "%s/Album%04d/%d.wav", stress_card,
+							 i % stress_albums, i / stress_albums);
+					struct stat st;
+					if (stat(file, &st) || utime(file, &(struct utimbuf){st.st_atime, st.st_mtime + 10})) {
+						stress_errors++;
+						return true;
+					}
+				}
+			}
+			stress_start = lv_tick_get();
 			stress_art = 0;
-			if (!library_scan_start(stress_card)) {
+			if (!(stress_scan == 3 ? library_scan_rebuild(stress_card) : library_scan_start(stress_card))) {
 				stress_errors++;
 				return true;
 			}
@@ -177,6 +205,8 @@ static bool stress_step(uint32_t now) {
 		dprintf(stress_fd, "STRESS cycle=%d heap=%zu mmap=%zu peakRSS=%ldKiB checks=%d/%d\n",
 				++stress_cycle, heap, mapped, ru.ru_maxrss, stress_rows, stress_covers);
 		if (stress_cycle >= stress_cycles) {
+			if (library_scan_running())
+				library_scan_stop();
 			stress_report();
 			return true;
 		}

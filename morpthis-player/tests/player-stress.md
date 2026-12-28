@@ -9,7 +9,7 @@ python3 tools/test_cover_changes.py
 python3 tools/test_cover_cache.py
 ```
 
-The driver creates a temporary card under /tmp, scans it twice, scrolls through
+The driver creates a temporary card under /tmp, runs a cold scan, an unchanged scan, a scan after changing 1% of timestamps and a cached rebuild, scrolls through
 the Albums panel and jumps between paused tracks on the player sheet. Each
 cycle moves the list 180 times at roughly 16 ms intervals and makes 144 track
 requests in bursts of 12 spaced 5 ms apart. It waits at least 65 ms and checks
@@ -39,27 +39,64 @@ player images with zero mismatches. Peak RSS held at 36,184 KiB for eight
 cycles. A separate 9,000-track, three-cycle AddressSanitizer run with leak
 detection reported no errors.
 
-## Manual scanning priorities
+## Incremental scanner comparison
 
-The 18,000-track cold scan spent 9.65 seconds building art. The repeat spent
-2.70 seconds before art and 38 ms checking art. The new scan trusts the
-index for unchanged keys, validates pixels when opened and skips empty
-batch flushes. Indexed albums pick up folder image changes on a full rescan.
+Scan Options offers **Scan changes** and **Full rebuild**. The former checks
+the selected folders for additions, removals and changed size or modification
+time. The latter recreates the index and still reuses valid parsed metadata.
+An empty library, a missing scope marker (including an upgrade from c654279),
+changed folder selection or incompatible organization rules requires a rebuild.
+Pending work resumes on the next manual scan or startup card check.
 
-1. Offer a manual **Scan changes** action using the existing SCAN_UPDATE path.
-   Keep a complete rebuild for repair and rule changes. Test additions, deletions,
-   folder artwork changes, CUE sheets and card replacement.
-2. Let the user browse as soon as indexing finishes. Prioritize the current
-   album, visible rows and queue before completing cold artwork in the background.
-   Save progress so interruption only costs unfinished work.
-3. Reuse metadata for unchanged files during full rebuilds. Key it by relative
-   path, size, mtime and parser version. Track CUE dependencies separately.
-4. Gather folder artwork candidates during traversal, retain WAV stat results,
-   and extract stream format and artwork offsets while the tag reader has the
-   file open. Move file reads outside the database lock.
-5. Benchmark SQLite commit sizes of 50, 100 and 200 tracks on the V1. Reuse
-   metadata statements and compare releasing pages every batch with a bounded
-   cache released at scan end. Check peak RAM, write failures and cancellation.
-6. Time enumeration, tag reads, SQL commits, album joining, artwork decode and
-   sync separately on FAT32 and exFAT. Compare cold, unchanged and 1% changed
-   libraries while playing audio before choosing device defaults.
+The scan page offers OK once indexing finishes. A separate background pass
+prepares remaining pictures. The worker yields to the player, visible rows and
+queue neighbors before decoding. A completed folder signature and committed
+rows let the next scan compare an interrupted folder without duplicating rows.
+
+### Back-to-back measurement
+
+Both binaries ran pinned to CPU 0 under WSL with the same 3,000-album
+generator, six tracks per album, Immersive layout, and temporary ext4 cards.
+These are individual elapsed times including artwork unless specified.
+
+| Operation | c654279 | New |
+| --- | ---: | ---: |
+| Initial indexing before artwork | 2,485 ms | 1,199 ms |
+| Initial scan including artwork | 11,918 ms | 4,207 ms |
+| Default unchanged scan | 2,395 ms | 122 ms |
+| Incremental with 180 timestamps advanced | unavailable | 330 ms |
+| Explicit repeat full rebuild | 2,395 ms | 929 ms |
+
+The changed run parsed 180 tracks. The full rebuild reused all 18,000 metadata
+records. In a separate 9,000-track tuning run, cached rebuilds took 884, 580
+and 382 ms at 50, 100 and 200 rows per transaction. Firmware uses 200 rows
+with a 1 MiB SQLite page cache during rebuilding.
+
+An eight-cycle run had 54,401 row samples and 1,142 player checks with no
+mismatches across 1,152 skip requests. Both p99 pass times were 2 ms. The
+longest of 1,412 refresh intervals was 29 ms. Peak RSS held at 37,480 KiB.
+A separate overlap run recorded a single 17 ms scroll pass, with a maximum
+refresh interval of 31 ms. The 9,000-track AddressSanitizer and leak check
+finished three cycles without a report.
+
+### Reproduction and device measurements
+
+Run the commands above, then use these extra cases.
+
+```sh
+python3 tools/test_incremental.py
+taskset -c 0 python3 tools/stress_player.py --albums 3000 --layout 3 --cycles 2 --overlap
+taskset -c 0 python3 tools/stress_player.py --albums 1500 --layout 3 --cycles 1 --batch 50
+```
+
+Set --batch to 100 or 200 to compare the transaction sizes. The cross-process
+test checks interruption, resume, renames, changed size with unchanged mtime,
+WAV format, folder changes, uniqueness and SQLite integrity.
+
+For physical comparison use the same files on FAT32 and exFAT. Capture
+SCAN_PROFILE and the album artwork pass line for cold, unchanged, changed
+and explicit rebuild runs. The fs field is the kernel filesystem type in hex.
+The walk time for a full rebuild is the traversal time less tag, insert and
+batch commit time. The incremental walk includes comparing names and file
+attributes. The artwork line reports decode and sync times. Repeat during
+playback to check for underruns. No physical card results are included.

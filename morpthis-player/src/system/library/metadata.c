@@ -490,14 +490,14 @@ static void flac_read_vorbis_comments(song_metadata_t *out, const uint8_t *block
 	}
 }
 
-static void read_flac_metadata(const char *filepath, song_metadata_t *out) {
-	FILE *f = fopen(filepath, "rb");
+static void read_flac_metadata(const char *filepath, song_metadata_t *out, FILE *file, scan_metadata_t *scan) {
+	FILE *f = file ? file : fopen(filepath, "rb");
 	if (!f) {
 		return;
 	}
 	uint8_t magic[4];
 	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "fLaC", 4) != 0) {
-		fclose(f);
+		if (!file) fclose(f);
 		return;
 	}
 
@@ -516,7 +516,13 @@ static void read_flac_metadata(const char *filepath, song_metadata_t *out) {
 		if (type == 0 && guard > 0) {
 			break; // STREAMINFO only ever comes first: not a FLAC to read tags from
 		}
-		if (type == 4 && size >= 8 && size <= (4u * 1024u * 1024u)) { // VORBIS_COMMENT
+		if (scan && type == 0 && size == 34) {
+			uint8_t si[34];
+			if (fread(si, 1, sizeof(si), f) != sizeof(si))
+				break;
+			scan->rate = (si[10] << 12) | (si[11] << 4) | (si[12] >> 4);
+			scan->bits = (((si[12] & 1) << 4) | (si[13] >> 4)) + 1;
+		} else if (type == 4 && size >= 8 && size <= (4u * 1024u * 1024u)) { // VORBIS_COMMENT
 			uint8_t *block = malloc(size);
 			if (block) {
 				if (fread(block, 1, size, f) == size) {
@@ -531,7 +537,7 @@ static void read_flac_metadata(const char *filepath, song_metadata_t *out) {
 			break;
 		}
 	}
-	fclose(f);
+	if (!file) fclose(f);
 }
 
 static void read_ogg_metadata(const char *filepath, song_metadata_t *out) {
@@ -1242,15 +1248,15 @@ static void read_id3v1(FILE *f, song_metadata_t *out) {
 	}
 }
 
-static void read_mp3_metadata(const char *filepath, song_metadata_t *out) {
-	FILE *f = fopen(filepath, "rb");
+static void read_mp3_metadata(const char *filepath, song_metadata_t *out, FILE *file) {
+	FILE *f = file ? file : fopen(filepath, "rb");
 	if (!f)
 		return;
 
 	read_id3v2(f, out);
 	read_id3v1(f, out);
 
-	fclose(f);
+	if (!file) fclose(f);
 }
 
 // ---------------------------------------------------------------------------
@@ -1371,8 +1377,8 @@ static void read_dff_metadata(FILE *f, song_metadata_t *out) {
 	}
 }
 
-static void read_dsd_metadata(const char *filepath, song_metadata_t *out) {
-	FILE *f = fopen(filepath, "rb");
+static void read_dsd_metadata(const char *filepath, song_metadata_t *out, FILE *file) {
+	FILE *f = file ? file : fopen(filepath, "rb");
 	if (!f) {
 		return;
 	}
@@ -1381,7 +1387,7 @@ static void read_dsd_metadata(const char *filepath, song_metadata_t *out) {
 	} else {
 		read_dff_metadata(f, out);
 	}
-	fclose(f);
+	if (!file) fclose(f);
 }
 
 // ---------------------------------------------------------------------------
@@ -1508,15 +1514,15 @@ static void fill_from_info(song_metadata_t *out, const song_metadata_t *info) {
 		out->track_number = info->track_number;
 }
 
-static void read_wav_metadata(const char *filepath, song_metadata_t *out) {
-	FILE *f = fopen(filepath, "rb");
+static void read_wav_metadata(const char *filepath, song_metadata_t *out, FILE *file, scan_metadata_t *scan) {
+	FILE *f = file ? file : fopen(filepath, "rb");
 	if (!f)
 		return;
 
 	char riff_header[12];
 	if (fread(riff_header, 1, 12, f) != 12 || memcmp(riff_header, "RIFF", 4) != 0 ||
 		memcmp(riff_header + 8, "WAVE", 4) != 0) {
-		fclose(f);
+		if (!file) fclose(f);
 		return;
 	}
 
@@ -1525,12 +1531,12 @@ static void read_wav_metadata(const char *filepath, song_metadata_t *out) {
 	// gigabytes turns negative, so the next position lands before the current
 	// one and the loop rereads the same bytes forever.
 	if (fseeko(f, 0, SEEK_END) != 0) {
-		fclose(f);
+		if (!file) fclose(f);
 		return;
 	}
 	off_t file_end = ftello(f);
 	if (fseeko(f, 12, SEEK_SET) != 0) {
-		fclose(f);
+		if (!file) fclose(f);
 		return;
 	}
 
@@ -1555,7 +1561,15 @@ static void read_wav_metadata(const char *filepath, song_metadata_t *out) {
 			break;
 		}
 
-		if (memcmp(chunk.id, "LIST", 4) == 0 && chunk.size >= 4) {
+		if (scan && !memcmp(chunk.id, "cue ", 4)) {
+			scan->wav_markers = true;
+		} else if (scan && !memcmp(chunk.id, "fmt ", 4) && chunk.size >= 16) {
+			uint8_t fmt[16];
+			if (fread(fmt, 1, sizeof(fmt), f) == sizeof(fmt)) {
+				scan->rate = (int)(fmt[4] | (fmt[5] << 8) | (fmt[6] << 16) | ((uint32_t)fmt[7] << 24));
+				scan->bits = fmt[14] | (fmt[15] << 8);
+			}
+		} else if (memcmp(chunk.id, "LIST", 4) == 0 && chunk.size >= 4) {
 			char list_type[4];
 			if (fread(list_type, 1, 4, f) == 4 && memcmp(list_type, "INFO", 4) == 0) {
 				read_wav_info(f, chunk_data_start + (off_t)chunk.size, &info);
@@ -1580,17 +1594,17 @@ static void read_wav_metadata(const char *filepath, song_metadata_t *out) {
 	}
 	fill_from_info(out, &info);
 
-	fclose(f);
+	if (!file) fclose(f);
 }
 
-static void read_aiff_metadata(const char *filepath, song_metadata_t *out) {
-	FILE *f = fopen(filepath, "rb");
+static void read_aiff_metadata(const char *filepath, song_metadata_t *out, FILE *file) {
+	FILE *f = file ? file : fopen(filepath, "rb");
 	if (!f)
 		return;
 
 	uint8_t form[12];
 	if (fread(form, 1, sizeof(form), f) != sizeof(form) || memcmp(form, "FORM", 4) != 0 || fseeko(f, 0, SEEK_END) != 0) {
-		fclose(f);
+		if (!file) fclose(f);
 		return;
 	}
 	off_t file_end = ftello(f);
@@ -1611,15 +1625,15 @@ static void read_aiff_metadata(const char *filepath, song_metadata_t *out) {
 		pos += 8 + (off_t)size + (off_t)(size & 1);
 	}
 
-	fclose(f);
+	if (!file) fclose(f);
 }
 
 // ---------------------------------------------------------------------------
 // MP4 / M4A / M4B: iTunes-style atoms, read by the container parser
 // ---------------------------------------------------------------------------
 
-static void read_mp4_metadata(const char *filepath, song_metadata_t *out) {
-	mp4_file_t *m = mp4_open(filepath);
+static void read_mp4_metadata(const char *filepath, song_metadata_t *out, mp4_file_t *mp4) {
+	mp4_file_t *m = mp4 ? mp4 : mp4_open(filepath);
 	if (!m) {
 		return;
 	}
@@ -1659,7 +1673,7 @@ static void read_mp4_metadata(const char *filepath, song_metadata_t *out) {
 		replaygain_field(out, "REPLAYGAIN_ALBUM_PEAK", value, strlen(value));
 	}
 
-	mp4_close(m);
+	if (!mp4) mp4_close(m);
 }
 
 // ---------------------------------------------------------------------------
@@ -1840,6 +1854,10 @@ static bool read_cue_metadata(const char *filepath, song_metadata_t *out) {
 }
 
 void metadata_read(const char *filepath, song_metadata_t *out) {
+	metadata_read_open(filepath, out, NULL, NULL, NULL);
+}
+
+void metadata_read_open(const char *filepath, song_metadata_t *out, FILE *file, mp4_file_t *mp4, scan_metadata_t *scan) {
 	memset(out, 0, sizeof(*out));
 
 	if (read_cue_metadata(filepath, out)) {
@@ -1853,19 +1871,19 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 	// the same way an mp3 does: an ID3v2 before the first frame, which is
 	// exactly what the decoder skips on open.
 	case DECODE_FORMAT_AAC_ADTS:
-		read_mp3_metadata(filepath, out);
+		read_mp3_metadata(filepath, out, file);
 		break;
 	case DECODE_FORMAT_FLAC:
-		read_flac_metadata(filepath, out);
+		read_flac_metadata(filepath, out, file, scan);
 		break;
 	case DECODE_FORMAT_OGG_VORBIS:
 		read_ogg_metadata(filepath, out);
 		break;
 	case DECODE_FORMAT_AAC_MP4:
-		read_mp4_metadata(filepath, out);
+		read_mp4_metadata(filepath, out, mp4);
 		break;
 	case DECODE_FORMAT_DSD:
-		read_dsd_metadata(filepath, out);
+		read_dsd_metadata(filepath, out, file);
 		break;
 	case DECODE_FORMAT_OPUS:
 		read_opus_metadata(filepath, out);
@@ -1878,9 +1896,9 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 		break;
 	default:
 		if (has_extension(filepath, ".wav")) {
-			read_wav_metadata(filepath, out);
+			read_wav_metadata(filepath, out, file, scan);
 		} else if (has_extension(filepath, ".aif") || has_extension(filepath, ".aiff") || has_extension(filepath, ".aifc")) {
-			read_aiff_metadata(filepath, out);
+			read_aiff_metadata(filepath, out, file);
 		}
 		break;
 	}

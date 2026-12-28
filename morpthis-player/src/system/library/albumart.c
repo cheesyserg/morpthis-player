@@ -706,7 +706,61 @@ static bool image_named_after(const char *name, const char *stem) {
 #define COVER_RANK_GENERIC 2
 #define COVER_RANK_NONE 1000
 
+// Cache only unambiguous directories. Collisions, allocation failures
+// and multiple pictures fall through to the normal ranking logic.
+#define HINT_SLOTS 8192
+typedef struct {
+	char *dir, *image;
+	bool multiple;
+} folder_hint_t;
+static _Thread_local folder_hint_t *hints;
+
+static folder_hint_t *folder_hint(const char *dir) {
+	unsigned hash = 2166136261u;
+	for (const unsigned char *p = (const unsigned char *)dir; *p; p++)
+		hash = (hash ^ *p) * 16777619u;
+	return &hints[hash % HINT_SLOTS];
+}
+
+void albumart_scan_folder(const char *dir) {
+	if (!hints)
+		hints = calloc(HINT_SLOTS, sizeof(*hints));
+	if (!hints)
+		return;
+	folder_hint_t *h = folder_hint(dir);
+	free(h->dir);
+	free(h->image);
+	*h = (folder_hint_t){.dir = strdup(dir)};
+}
+
+void albumart_scan_name(const char *dir, const char *name) {
+	if (!hints || !is_image_name(name))
+		return;
+	folder_hint_t *h = folder_hint(dir);
+	if (h->image || !(h->image = strdup(name)))
+		h->multiple = true;
+}
+
+void albumart_scan_clear(void) {
+	if (!hints)
+		return;
+	for (int i = 0; i < HINT_SLOTS; i++) {
+		free(hints[i].dir);
+		free(hints[i].image);
+	}
+	free(hints);
+	hints = NULL;
+}
+
 static bool find_cover_file(const char *dirpath, const char *audio_stem, char *out_path, size_t out_size) {
+	if (hints) {
+		folder_hint_t *h = folder_hint(dirpath);
+		if (h->dir && !strcmp(h->dir, dirpath) && !h->multiple) {
+			if (!h->image)
+				return false;
+			return snprintf(out_path, out_size, "%s/%s", dirpath, h->image) < (int)out_size;
+		}
+	}
 	DIR *dir = opendir(dirpath);
 	if (!dir)
 		return false;
@@ -987,7 +1041,7 @@ static bool at(FILE *f, off_t pos, void *data, size_t n) {
 	return pos >= 0 && !fseeko(f, pos, SEEK_SET) && fread(data, 1, n, f) == n;
 }
 
-static bool locate_picture(FILE *f, off_t file_size, off_t *offset, size_t *length) {
+bool albumart_locate(FILE *f, off_t file_size, off_t *offset, size_t *length) {
 	uint8_t buf[2048];
 	if (!at(f, 0, buf, 12))
 		return false;
@@ -1101,7 +1155,7 @@ bool albumart_open_range(const char *path, int candidate, art_input_t *in, off_t
 				goto fail;
 			offset = start;
 			length = bytes;
-		} else if (!locate_picture(file, st.st_size, &offset, &length)) {
+		} else if (!albumart_locate(file, st.st_size, &offset, &length)) {
 			goto fail;
 		}
 	}

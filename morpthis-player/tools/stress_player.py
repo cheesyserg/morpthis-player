@@ -45,18 +45,22 @@ def main():
     parser.add_argument("--tracks", type=int, default=6)
     parser.add_argument("--cycles", type=int, default=4)
     parser.add_argument("--layout", type=int, choices=range(5), default=0)
+    parser.add_argument("--batch", type=int, choices=(50, 100, 200), default=200)
+    parser.add_argument("--overlap", action="store_true", help="Scroll while the first artwork pass runs")
     parser.add_argument("--binary", default="./morpthis_player_host")
     args = parser.parse_args()
     if not (32 <= args.albums <= 4096 and 1 <= args.tracks <= 99 and 1 <= args.cycles <= 100):
         parser.error("Use 32–4096 albums, 1–99 tracks and 1–100 cycles")
     root = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         card = Path(tmp)
         config = card / "settings.ini"
         config.write_text(f"[ui]\nlanguage=en\n[screen]\nplayer_layout_alt={args.layout}\n[power]\nscreen_off_seconds=60\n")
         generate(card, args.albums, args.tracks)
         env = dict(os.environ, MORPTHIS_CONFIG=str(config), MORPTHIS_SD_ROOT=tmp,
-                   MORPTHIS_STRESS_CARD=tmp, MORPTHIS_PANEL="240x320", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software")
+                   MORPTHIS_STRESS_CARD=tmp, MORPTHIS_SCAN_BATCH=str(args.batch), MORPTHIS_PANEL="240x320", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software")
+        if args.overlap:
+            env["MORPTHIS_OVERLAP"] = "1"
         with tempfile.TemporaryFile() as log:
             p = subprocess.run([args.binary, "--stress-ui", str(args.albums), str(args.tracks), str(args.cycles)],
                                cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -64,7 +68,7 @@ def main():
             log.seek(0)
             output = log.read().decode(errors="replace")
             for line in output.splitlines():
-                if any(s in line for s in ("STRESS ", "album artwork pass", "Sanitizer", "runtime error:")):
+                if any(s in line for s in ("STRESS ", "SCAN_PROFILE", "album artwork pass", "Sanitizer", "runtime error:")):
                     print(line)
             if p.returncode or "STRESS PASS" not in output:
                 print(output[-2000:])

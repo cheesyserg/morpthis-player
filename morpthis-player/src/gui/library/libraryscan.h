@@ -20,5 +20,6 @@ void libraryscan_begin(void);
 // Asks which of the card's top-level folders to scan, saves the choice
 // (library_scan_folders_set) and opens the page, which starts the scan.
 void libraryscan_choose_folders(void);
+void libraryscan_choose_rebuild(void);
 
 #endif /* LIBRARYSCAN_H */

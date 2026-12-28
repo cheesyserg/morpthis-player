@@ -61,9 +61,9 @@ char **library_scan_folders(int *count);
 void library_scan_folders_free(char **names, int count);
 void library_scan_folders_set(const char *const *names, int count);
 
-// Starts a scan of `root`, wiping whatever was indexed before. Returns false
-// if a scan is already running or the database is not open. A Detect changes
-// run in progress is stopped first: the scan does everything it would.
+// Manual scan updates the selected folders, rebuilding if empty or the scope changed.
+// Explicit rebuild recreates the index from all selected files.
+bool library_scan_rebuild(const char *root);
 bool library_scan_start(const char *root);
 
 // "Detect changes": at startup and whenever the card comes back -- put in

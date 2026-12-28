@@ -79,6 +79,8 @@ static bool started, dedicated;
 static pthread_cond_t player_wakeup = PTHREAD_COND_INITIALIZER;
 static char warm[2][512];
 static int warm_count;
+static bool warming;
+static pthread_cond_t foreground_done = PTHREAD_COND_INITIALIZER;
 
 // ---------------------------------------------------------------------------
 // Pixels the interface thread has finished with.
@@ -149,6 +151,26 @@ static int next_pending(void) {
 	return newest;
 }
 
+// During prebuild, give interactive decodes and neighbor reads first
+// access to the card. Bound the wait so cancellation still makes progress.
+void coverloader_yield_to_ui(void) {
+	pthread_mutex_lock(&lock);
+	bool busy = player_job.pending || player_job.running || warm_count || warming;
+	for (int i = 0; !busy && i < COVERLOADER_SLOTS; i++)
+		busy = slots[i].pending || slots[i].running;
+	if (busy) {
+		struct timespec until;
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += 20000000;
+		if (until.tv_nsec >= 1000000000) {
+			until.tv_nsec -= 1000000000;
+			until.tv_sec++;
+		}
+		pthread_cond_timedwait(&foreground_done, &lock, &until);
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 // Runs one dual job. Called with the lock held; drops it for the decode and
 // returns WITHOUT it, so the caller must not unlock again. Unlocking a mutex
 // this thread no longer owns is undefined behaviour, and on glibc it clears
@@ -174,6 +196,7 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 
 	pthread_mutex_lock(&lock);
 	job->running = false;
+	pthread_cond_signal(&foreground_done);
 
 	if (job->generation != generation) {
 		ready = NULL;
@@ -297,9 +320,14 @@ static void *worker(void *arg) {
 			int w = player_job.first_w, h = player_job.first_h;
 			if (warm_count)
 				memcpy(path, warm[--warm_count], sizeof(path));
+			warming = true;
 			pthread_mutex_unlock(&lock);
 			if (path[0] && power_screen_is_on())
 				cover_warm_path(path, w, h);
+			pthread_mutex_lock(&lock);
+			warming = false;
+			pthread_cond_signal(&foreground_done);
+			pthread_mutex_unlock(&lock);
 			continue;
 		}
 
@@ -320,6 +348,7 @@ static void *worker(void *arg) {
 
 		pthread_mutex_lock(&lock);
 		slot->running = false;
+		pthread_cond_signal(&foreground_done);
 
 		if (slot->generation != generation) {
 			// The row moved on during the decode. Nobody wants this.

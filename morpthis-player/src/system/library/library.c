@@ -1,4 +1,6 @@
 #include "library.h"
+#include "albumart.h"
+#include <sys/vfs.h>
 
 #include "src/system/library/audiobookdb.h"
 #include "src/system/playback/playlist.h"
@@ -269,13 +271,13 @@ static const char *const SORT_INDEXES[] = {
 // unlike mtime it is not carried over from wherever the file was copied from.
 #define TRACK_ORDER_ADDED "ctime"
 
-// Rows are committed in small batches. This is not a tuning knob: an open
-// transaction holds its dirty pages in memory, and on a device with ten
-// megabytes free a scan that only commits at the end is a scan that gets the
-// player killed. Fifty rows is frequent enough that the index on disk is never
-// far behind what the counter says, and each commit is followed by handing the
-// page cache back.
-#define SCAN_COMMIT_EVERY 50
+// Bound dirty pages with a small SQLite cache. Larger transactions
+// amortize journal writes and still leave frequent resume checkpoints.
+static int scan_batch = 200;
+static struct {
+	unsigned hits, parsed, tags_ms, sql_ms, commit_ms, join_ms, walk_ms;
+} profile;
+
 
 // Deepest directory nesting the walk will follow. Guards against a symlink
 // loop turning into an infinite scan.
@@ -364,8 +366,8 @@ unsigned library_revision(library_list_t kind) {
 }
 
 static pthread_t scan_thread;
-static volatile bool scan_running;
-static volatile bool scan_cancel;
+static atomic_bool scan_running;
+static atomic_bool scan_cancel;
 // Set when the database itself stops answering -- a failed prepare, a
 // transaction that will not commit. The walk stops on scan_cancel, and this
 // says the stop was a fault rather than the user pressing back.
@@ -392,6 +394,7 @@ static bool scan_log_files;
 // (library_reorganize).
 typedef enum {
 	SCAN_FULL,
+	SCAN_REFRESH,
 	SCAN_UPDATE,
 	SCAN_REORGANIZE,
 } scan_mode_t;
@@ -3089,71 +3092,6 @@ static uint32_t le32(const unsigned char *p) {
 	return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];
 }
 
-// STREAMINFO packs the rate in 20 bits and the depth in 5, straddling bytes.
-static void probe_flac(FILE *f, int *rate, int *bits) {
-	unsigned char head[4];
-	if (fread(head, 1, 4, f) != 4) {
-		return;
-	}
-	// An ID3 tag before the stream is legal and common: skip it and look again.
-	if (head[0] == 'I' && head[1] == 'D' && head[2] == '3') {
-		unsigned char rest[6];
-		if (fread(rest, 1, 6, f) != 6) {
-			return;
-		}
-		long skip = ((long)(rest[2] & 0x7f) << 21) | ((long)(rest[3] & 0x7f) << 14) | ((long)(rest[4] & 0x7f) << 7) |
-					(rest[5] & 0x7f);
-		if (fseek(f, 10 + skip, SEEK_SET) != 0 || fread(head, 1, 4, f) != 4) {
-			return;
-		}
-	}
-	if (memcmp(head, "fLaC", 4) != 0) {
-		return;
-	}
-
-	unsigned char block[38]; // 4 bytes of block header, then 34 of STREAMINFO
-	if (fread(block, 1, sizeof(block), f) != sizeof(block)) {
-		return;
-	}
-	if ((block[0] & 0x7f) != 0) {
-		return; // the first block is meant to be STREAMINFO
-	}
-	const unsigned char *si = block + 4;
-	*rate = (int)(((uint32_t)si[10] << 12) | ((uint32_t)si[11] << 4) | (uint32_t)(si[12] >> 4));
-	*bits = (int)((((si[12] & 0x01) << 4) | (si[13] >> 4)) + 1);
-}
-
-static void probe_wav(FILE *f, int *rate, int *bits) {
-	unsigned char head[12];
-	if (fread(head, 1, sizeof(head), f) != sizeof(head) || memcmp(head, "RIFF", 4) != 0 ||
-		memcmp(head + 8, "WAVE", 4) != 0) {
-		return;
-	}
-	// The chunks, until `fmt `. Bounded: a file that is not one would otherwise
-	// be walked to its end.
-	for (int i = 0; i < 32; i++) {
-		unsigned char chunk[8];
-		if (fread(chunk, 1, sizeof(chunk), f) != sizeof(chunk)) {
-			return;
-		}
-		uint32_t size = le32(chunk + 4);
-		if (memcmp(chunk, "fmt ", 4) == 0) {
-			unsigned char fmt[16];
-			if (size < sizeof(fmt) || fread(fmt, 1, sizeof(fmt), f) != sizeof(fmt)) {
-				return;
-			}
-			*rate = (int)le32(fmt + 4);
-			*bits = (int)(fmt[14] | ((uint32_t)fmt[15] << 8));
-			return;
-		}
-		if (fseek(f, (long)size + (size & 1), SEEK_CUR) != 0) {
-			return;
-		}
-	}
-}
-
-// DSF: a 28-byte "DSD " chunk, then a `fmt ` chunk carrying the rate 28 bytes
-// in. The same offsets parse_dsf() in the decoder reads.
 static void probe_dsf(FILE *f, int *rate, int *bits) {
 	unsigned char head[80]; // 28 of DSD chunk, then the head of the fmt chunk
 	if (fread(head, 1, sizeof(head), f) != sizeof(head) || memcmp(head, "DSD ", 4) != 0 ||
@@ -3168,13 +3106,8 @@ static void probe_dsf(FILE *f, int *rate, int *bits) {
 // they cannot be had cheaply. `alac` says the file is lossless MP4, which the
 // extension cannot say: a .m4a is AAC or ALAC and only the sample entry knows
 // which.
-static void probe_stream_format(const char *path, const char *filename, int *rate, int *bits, bool *alac) {
-	*rate = 0;
-	*bits = 0;
-	*alac = false;
-
-	bool flac = has_extension(filename, ".flac");
-	bool wav = has_extension(filename, ".wav");
+static void probe_stream_format(const char *path, const char *filename, int *rate, int *bits, bool *alac,
+								FILE *f, mp4_file_t *m) {
 	bool dsf = has_extension(filename, ".dsf");
 
 	if (has_extension(filename, ".ape")) {
@@ -3189,7 +3122,7 @@ static void probe_stream_format(const char *path, const char *filename, int *rat
 	if (mp4) {
 		// The player's own parser: it is already opening these files to find out
 		// whether they are video, and it knows the rate.
-		mp4_file_t *m = mp4_open(path);
+
 		if (m) {
 			*rate = mp4_audio_sample_rate(m);
 			if (mp4_audio_codec(m) == MP4_CODEC_ALAC) {
@@ -3203,26 +3136,14 @@ static void probe_stream_format(const char *path, const char *filename, int *rat
 					*bits = cfg[5];
 				}
 			}
-			mp4_close(m);
+
 		}
 		return;
 	}
-	if (!flac && !wav && !dsf) {
-		return;
-	}
-
-	FILE *f = fopen(path, "rb");
-	if (!f) {
-		return;
-	}
-	if (flac) {
-		probe_flac(f, rate, bits);
-	} else if (wav) {
-		probe_wav(f, rate, bits);
-	} else {
+	if (dsf && f) {
+		rewind(f);
 		probe_dsf(f, rate, bits);
 	}
-	fclose(f);
 }
 
 // Which format code the row records, matching the stock numbering where it has
@@ -3688,7 +3609,7 @@ static int split_names(const char *text, unsigned separators, char *const *excep
 // The statements a scan runs over and over. Prepared once when the scan starts
 // and reused for every row: re-parsing the same INSERT for each of ten thousand
 // tracks costs both time and, because each parse allocates, memory churn.
-static sqlite3_stmt *stmt_track;
+static sqlite3_stmt *stmt_track, *stmt_range;
 static sqlite3_stmt *stmt_album;
 static sqlite3_stmt *stmt_artist;
 static sqlite3_stmt *stmt_genre;
@@ -3698,6 +3619,8 @@ static sqlite3_stmt *stmt_artist_link;
 static sqlite3_stmt *stmt_genre_link;
 
 static void finalize_statements(void) {
+	sqlite3_finalize(stmt_range);
+	stmt_range = NULL;
 	sqlite3_finalize(stmt_track);
 	sqlite3_finalize(stmt_album);
 	sqlite3_finalize(stmt_artist);
@@ -3712,6 +3635,8 @@ static void finalize_statements(void) {
 
 static bool prepare_statements(void) {
 	finalize_statements();
+	sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO ART_RANGE(path,size,mtime,start,bytes) VALUES(?,?,?,?,?)",
+					   -1, &stmt_range, NULL);
 
 	static const char *const LOOKUP_SQL[] = {
 		"INSERT OR IGNORE INTO ALBUM_TABLE(id,album,character,cn,sortkey) VALUES(0,?,?,?,?)",
@@ -3814,7 +3739,8 @@ static void lookup_names(sqlite3_stmt *lookup, sqlite3_stmt *link, const char *p
 	}
 }
 
-static void insert_track(const char *path, const char *filename, const song_metadata_t *tags, const struct stat *st) {
+static void insert_track(const char *path, const char *filename, const song_metadata_t *tags, const struct stat *st,
+						 const scan_metadata_t *info) {
 	if (!stmt_track) {
 		return;
 	}
@@ -3857,7 +3783,22 @@ static void insert_track(const char *path, const char *filename, const song_meta
 	// does not give them up cheaply -- see probe_stream_format().
 	int rate = 0, bits = 0;
 	bool alac = false;
-	probe_stream_format(path, filename, &rate, &bits, &alac);
+	if (info) {
+		rate = info->rate;
+		bits = info->bits;
+		alac = info->alac;
+		if (stmt_range && info->art_bytes && info->art_start >= 0 && info->art_start <= st->st_size &&
+			info->art_bytes <= (uint64_t)(st->st_size - info->art_start)) {
+			sqlite3_bind_text(stmt_range, 1, path, -1, SQLITE_STATIC);
+			sqlite3_bind_int64(stmt_range, 2, st->st_size);
+			sqlite3_bind_int64(stmt_range, 3, st->st_mtime);
+			sqlite3_bind_int64(stmt_range, 4, info->art_start);
+			sqlite3_bind_int64(stmt_range, 5, info->art_bytes);
+			sqlite3_step(stmt_range);
+			sqlite3_reset(stmt_range);
+			sqlite3_clear_bindings(stmt_range);
+		}
+	}
 	sqlite3_bind_int(stmt_track, column++, rate);									 // sample_rate
 	sqlite3_bind_int(stmt_track, column++, bits);									 // bit
 	sqlite3_bind_int(stmt_track, column++, alac ? FORMAT_ALAC : format_of(filename)); // format
@@ -4162,19 +4103,19 @@ static bool is_video_file(const char *path, const char *name) {
 
 // Indexes one file: read the tags, write the row, commit every so often. Split
 // out of the walk, which has two phases with this sitting between them.
-static void scan_indexed(const char *path, const char *name, const song_metadata_t *tags, const struct stat *st) {
+static void scan_indexed(const char *path, const char *name, const song_metadata_t *tags, const struct stat *st,
+						 const scan_metadata_t *info) {
 	pthread_mutex_lock(&db_lock);
 	if (db) {
-		insert_track(path, name, tags, st);
+		uint32_t start = now_ms();
+		insert_track(path, name, tags, st, info);
+		profile.sql_ms += now_ms() - start;
 		scan_found++;
 
-		if (scan_found % SCAN_COMMIT_EVERY == 0) {
+		if (scan_found % scan_batch == 0) {
+			start = now_ms();
 			bool ok = exec("COMMIT");
-			// Give the pages back rather than letting the cache grow to
-			// its limit and stay there for the rest of the scan.
-			if (db) {
-				sqlite3_db_release_memory(db);
-			}
+			profile.commit_ms += now_ms() - start;
 			ok = exec("BEGIN") && ok;
 			// A card that has stopped taking writes -- the usual reason a
 			// commit fails -- will not start again on the next thousand
@@ -4379,7 +4320,7 @@ static bool scan_cue_sheet(const char *path, const struct stat *st) {
 			snprintf(tags.title, sizeof(tags.title), "%s", shown);
 		}
 
-		scan_indexed(vpath, tags.title, &tags, st);
+		scan_indexed(vpath, tags.title, &tags, st, NULL);
 	}
 
 	if (cue->track_count > 0) {
@@ -4414,22 +4355,52 @@ static void scan_one_file(const char *child, const char *name, const struct stat
 		return; // a sheet in this folder already indexed it, track by track
 	}
 
-	// A WAV can hold its own track list, in the RIFF markers a vinyl rip
-	// leaves behind. It is read the same way a sheet is, with the file
-	// standing in for the sheet; when there are no markers this returns false
-	// and the file is indexed whole. A .cue beside it wins: it was checked
-	// above and has already claimed the audio.
-	if (cue_wav_has_markers(name) && scan_cue_sheet(child, st)) {
-		return;
+	uint32_t start = now_ms();
+	scan_metadata_t info = {0};
+	if (metadata_scan_cache(child, st, &info, false)) {
+		profile.hits++;
+	} else {
+		// Only ordinary files are cached. Sheets and WAV marker tracks
+		// retain their own claim and dependency checks.
+		bool mp4 = has_extension(name, ".m4a") || has_extension(name, ".alac") || has_extension(name, ".mp4");
+		mp4_file_t *m = mp4 ? mp4_open(child) : NULL;
+		if (m && mp4_has_video(m) && !has_extension(name, ".mp4")) {
+			mp4_close(m);
+			return;
+		}
+		bool shared = has_extension(name, ".wav") || has_extension(name, ".flac") ||
+					  has_extension(name, ".mp3") || has_extension(name, ".aac") ||
+					  has_extension(name, ".dsf") || has_extension(name, ".aiff") || has_extension(name, ".aif");
+		FILE *f = shared ? fopen(child, "rb") : NULL;
+		bool cacheable = (!shared || f) && (!mp4 || m);
+		metadata_read_open(child, &info.tags, f, m, &info);
+		if (info.wav_markers && scan_cue_sheet(child, st)) {
+			if (f)
+				fclose(f);
+			return;
+		}
+		probe_stream_format(child, name, &info.rate, &info.bits, &info.alac, f, m);
+		if (f) {
+			albumart_locate(f, st->st_size, &info.art_start, &info.art_bytes);
+			fclose(f);
+		}
+		if (m) {
+			uint64_t offset;
+			uint32_t bytes;
+			bool png;
+			if (mp4_cover_art(m, &offset, &bytes, &png) && offset <= (uint64_t)st->st_size &&
+				bytes <= (uint64_t)st->st_size - offset) {
+				info.art_start = offset;
+				info.art_bytes = bytes;
+			}
+			mp4_close(m);
+		}
+		if (cacheable && !info.wav_markers)
+			metadata_scan_cache(child, st, &info, true);
+		profile.parsed++;
 	}
-
-	song_metadata_t tags;
-	metadata_read(child, &tags);
-	// Kept on the card so the player does not have to read it again between two
-	// frames: this is the only place every track's tags are parsed, and the row
-	// is a kilobyte and a half against the picture's hundred. See metadata.h.
-	metadata_cache_store(child, &tags);
-	scan_indexed(child, name, &tags, st);
+	profile.tags_ms += now_ms() - start;
+	scan_indexed(child, name, &info.tags, st, &info);
 }
 
 // One directory open at a time.
@@ -4513,6 +4484,7 @@ static void scan_directory(const char *path, int depth) {
 	}
 
 	set_scan_folder(path);
+	albumart_scan_folder(path);
 	cue_claimed_count = 0; // the claims below belong to this directory only
 	folder_sig_t sig = {0, 0};
 
@@ -4536,6 +4508,7 @@ static void scan_directory(const char *path, int depth) {
 			continue;
 		}
 
+		albumart_scan_name(path, de->d_name);
 		char child[512];
 		if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child)) {
 			continue; // path too long to be useful
@@ -4546,6 +4519,14 @@ static void scan_directory(const char *path, int depth) {
 		// twelfth -- not an infinite loop, but an explosion of work and
 		// duplicate rows. Symlinks to files are followed, which is harmless:
 		// the stat() below resolves them.
+		// Defer the only stat of ordinary WAVs until after the CUE pass.
+		if (de->d_type == DT_REG && cue_wav_has_markers(de->d_name) && is_playable(de->d_name) &&
+			!(depth == 0 && scan_folder_count > 0) && namelist_add(&wavs, de->d_name)) {
+			folder_sig_add(&sig, de->d_name, false);
+			continue;
+		}
+		if (de->d_type == DT_REG && !is_playable(de->d_name))
+			continue;
 		struct stat st;
 		if (lstat(child, &st) != 0) {
 			continue;
@@ -4580,11 +4561,6 @@ static void scan_directory(const char *path, int depth) {
 		folder_sig_add(&sig, de->d_name, false);
 		if (depth == 0 && scan_folder_count > 0) {
 			continue; // loose files at the root belong to no chosen folder
-		}
-
-		if (is_video_file(child, de->d_name)) {
-			printf("library: %s is a video; it does not go into the music library\n", child);
-			continue;
 		}
 
 		// Held back unless the list is full, in which case indexing it now is
@@ -4634,6 +4610,28 @@ static void scan_directory(const char *path, int depth) {
 }
 
 // A scan: the tables emptied, the card walked, every file read.
+// Keep the scope with the index on the card. A committed folder signature
+// is a checkpoint. On restart an unfinished folder is compared row by row.
+static unsigned scope_hash(void) {
+	unsigned hash = 2166136261u;
+	for (int i = 0; i < scan_folder_count; ++i) {
+		const unsigned char *p = (const unsigned char *)scan_folder_names[i];
+		do {
+			hash = (hash ^ *p) * 16777619u;
+		} while (*p++);
+	}
+	return hash;
+}
+
+static bool scope_matches(void) {
+	pthread_mutex_lock(&db_lock);
+	char sql[160];
+	snprintf(sql, sizeof(sql), "SELECT count(*) FROM ORGANIZE_STATE WHERE id=1 AND rules='v2-%08x'", scope_hash());
+	bool match = db && count_rows(sql) > 0;
+	pthread_mutex_unlock(&db_lock);
+	return match;
+}
+
 static void full_scan_run(void) {
 	if (scan_folder_count > 0) {
 		printf("library: scanning %s, %d chosen folder(s)\n", scan_root, scan_folder_count);
@@ -4642,6 +4640,18 @@ static void full_scan_run(void) {
 	}
 
 	pthread_mutex_lock(&db_lock);
+	exec("PRAGMA cache_size=-1024");
+	if (!exec("BEGIN")) {
+		scan_cancel = scan_db_failed = true;
+		pthread_mutex_unlock(&db_lock);
+		return;
+	}
+	char scope[160];
+	snprintf(scope, sizeof(scope), "INSERT OR REPLACE INTO ORGANIZE_STATE VALUES(1,'v2-%08x')", scope_hash());
+	exec(scope);
+	organize_state_put(&rules);
+	exec("DELETE FROM COUNT_TABLE");
+	exec("DELETE FROM ART_RANGE");
 	exec("DELETE FROM MEDIA_TABLE");
 	exec("DELETE FROM ALBUM_TABLE");
 	exec("DELETE FROM ALBUM_GROUP_TABLE");
@@ -4657,7 +4667,7 @@ static void full_scan_run(void) {
 	bump_generation(GEN_MEDIA);
 	// Without the statements every insert is a silent no-op, and the scan
 	// would walk the whole card to produce an empty library.
-	if (!prepare_statements() || !exec("BEGIN")) {
+	if (!prepare_statements()) {
 		fprintf(stderr, "library: cannot start the scan, the database is not writable\n");
 		scan_db_failed = true;
 		scan_cancel = true;
@@ -4665,7 +4675,11 @@ static void full_scan_run(void) {
 	pthread_mutex_unlock(&db_lock);
 
 	if (!scan_cancel) {
+		uint32_t walk_start = now_ms();
 		scan_directory(scan_root, 0);
+		unsigned spent = profile.tags_ms + profile.sql_ms + profile.commit_ms;
+		unsigned elapsed = now_ms() - walk_start;
+		profile.walk_ms = elapsed > spent ? elapsed - spent : 0;
 	}
 
 	pthread_mutex_lock(&db_lock);
@@ -4682,6 +4696,7 @@ static void full_scan_run(void) {
 	snprintf(sql, sizeof(sql), "INSERT INTO COUNT_TABLE(cn) VALUES(%d)", scan_found);
 	exec(sql);
 
+	exec("PRAGMA cache_size=-256");
 	// Nothing is going to read the index for a while; give the cache back
 	// rather than sitting on it until the player is killed for it.
 	if (db) {
@@ -4693,7 +4708,9 @@ static void full_scan_run(void) {
 	if (rules.join_albums && !scan_db_failed) {
 		int count = 0;
 		char **albums = album_names("SELECT DISTINCT album FROM MEDIA_TABLE WHERE album <> ''", &count);
+		uint32_t join_start = now_ms();
 		int joined = album_join(albums, count);
+		profile.join_ms += now_ms() - join_start;
 		names_free(albums, count);
 		printf("library: %d tracks joined into the album of their folder\n", joined);
 	}
@@ -5097,6 +5114,7 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 		return;
 	}
 	set_scan_folder(path);
+	albumart_scan_folder(path);
 
 	namelist_t subdirs, dirs, files;
 	namelist_init(&subdirs);
@@ -5115,6 +5133,7 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 			continue;
 		}
 
+		albumart_scan_name(path, de->d_name);
 		char child[512];
 		if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child)) {
 			continue;
@@ -5308,7 +5327,7 @@ static void update_retagged(walk_t *w) {
 	}
 	typedef struct {
 		sqlite3_int64 rowid;
-		sqlite3_int64 mtime;
+		sqlite3_int64 mtime, size;
 		char path[600];
 	} slice_row_t;
 	slice_row_t *slice = malloc(RETAG_SLICE * sizeof(*slice));
@@ -5319,7 +5338,7 @@ static void update_retagged(walk_t *w) {
 	// Prepared once rather than once a slice: the statement never changes, and a
 	// card's worth of rows is a hundred slices. Finalized below, after the loop
 	// whichever way it ends.
-	const char *sql = "SELECT rowid, path, mtime FROM MEDIA_TABLE WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
+	const char *sql = "SELECT rowid, path, mtime, size FROM MEDIA_TABLE WHERE rowid > ?1 ORDER BY rowid LIMIT ?2";
 	pthread_mutex_lock(&db_lock);
 	sqlite3_stmt *stmt = NULL;
 	bool prepared = db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
@@ -5343,6 +5362,7 @@ static void update_retagged(walk_t *w) {
 				const char *path = (const char *)sqlite3_column_text(stmt, 1);
 				slice[n].rowid = sqlite3_column_int64(stmt, 0);
 				slice[n].mtime = sqlite3_column_int64(stmt, 2);
+				slice[n].size = sqlite3_column_int64(stmt, 3);
 				snprintf(slice[n].path, sizeof(slice[n].path), "%s", path ? path : "");
 				n++;
 			}
@@ -5356,7 +5376,7 @@ static void update_retagged(walk_t *w) {
 		for (int i = 0; i < n && !scan_cancel && !w->full; i++) {
 			const char *path = slice[i].path;
 			if (!path[0] || !in_walked_folders(path) || under_folders(&w->gone_folders, path) ||
-				bsearch(&slice[i].rowid, w->gone.ids, (size_t)w->gone.count, sizeof(sqlite3_int64), id_cmp)) {
+				(w->gone.count && bsearch(&slice[i].rowid, w->gone.ids, (size_t)w->gone.count, sizeof(sqlite3_int64), id_cmp))) {
 				continue;
 			}
 			// A sheet's tracks, and a WAV's marker tracks, are one file.
@@ -5369,7 +5389,8 @@ static void update_retagged(walk_t *w) {
 			snprintf(last_file, sizeof(last_file), "%s", file);
 
 			struct stat st;
-			bool changed = stat(file, &st) == 0 && (sqlite3_int64)st.st_mtime != slice[i].mtime;
+			bool changed = stat(file, &st) == 0 && ((sqlite3_int64)st.st_mtime != slice[i].mtime ||
+												st.st_size != slice[i].size);
 			if (!changed || namelist_has(&w->reread, file)) {
 				continue;
 			}
@@ -5655,15 +5676,18 @@ static void update_run(void) {
 	while (!scan_cancel) {
 		walk_t walk;
 		walk_init(&walk);
+		uint32_t walk_start = now_ms();
 		update_folder(scan_root, 0, &walk);
 		if (walk.root_failed) {
+			scan_cancel = true;
 			printf("library: %s cannot be read; nothing looked at\n", scan_root);
 			walk_free(&walk);
 			break;
 		}
-		if (rules.retagged && !scan_cancel) {
+		if ((rules.retagged || scan_mode == SCAN_REFRESH) && !scan_cancel) {
 			update_retagged(&walk);
 		}
+		profile.walk_ms += now_ms() - walk_start;
 		// A walk that saw an empty card is not written down either, or the
 		// next one would take the empty card for the one to compare against.
 		bool refused = false;
@@ -5675,7 +5699,7 @@ static void update_run(void) {
 
 		if (walk_pending(&walk) > 0 && !scan_cancel) {
 			printf("library: %d new file(s) and %d changed one(s) to read\n", walk.found.count, walk.reread.count);
-			if (!reading && update_listener) {
+			if (!reading && update_listener && scan_mode == SCAN_UPDATE) {
 				update_listener(LIBRARY_UPDATE_ADDING, walk.found.count, 0, walk.reread.count);
 			}
 			reading = true;
@@ -5724,7 +5748,9 @@ static void update_run(void) {
 		snprintf(sql, sizeof(sql), "SELECT DISTINCT album FROM MEDIA_TABLE WHERE id > %d AND album <> ''", scan_id_base);
 		int count = 0;
 		char **albums = album_names(sql, &count);
+		uint32_t join_start = now_ms();
 		album_join(albums, count);
+		profile.join_ms += now_ms() - join_start;
 		names_free(albums, count);
 	}
 
@@ -5866,6 +5892,13 @@ static bool reorganize_run(void) {
 	return done;
 }
 
+static bool scan_pending(void) {
+	pthread_mutex_lock(&db_lock);
+	bool pending = db && count_rows("SELECT count(*) FROM ORGANIZE_STATE WHERE id=2") > 0;
+	pthread_mutex_unlock(&db_lock);
+	return pending;
+}
+
 static void *scan_thread_func(void *arg) {
 	(void)arg;
 
@@ -5879,35 +5912,45 @@ static void *scan_thread_func(void *arg) {
 		thread_be_low_priority("library update");
 	}
 
-	switch (scan_mode) {
-	case SCAN_FULL:
+	memset(&profile, 0, sizeof(profile));
+	uint32_t started = now_ms();
+	bool manual = scan_mode == SCAN_FULL || scan_mode == SCAN_REFRESH;
+	if (manual) {
+		pthread_mutex_lock(&db_lock);
+		exec("INSERT OR REPLACE INTO ORGANIZE_STATE VALUES(2,'pending')");
+		pthread_mutex_unlock(&db_lock);
+	}
+	if (scan_mode == SCAN_FULL)
 		full_scan_run();
-		if (!scan_cancel && !scan_db_failed) {
-			playlists_follow_library();
-			// The tags this scan parsed are on the card in the batch they were
-			// written in; close it before the pass below starts writing artwork
-			// into the same database on its own terms.
-			metadata_cache_flush();
-			// The index is final and the progress page is still up: this is where
-			// the artwork is rendered into the cache, so the first visit to the
-			// album list is a read. Stop still works -- the hook polls
-			// library_scan_stopping().
-			if (scan_finish_hook) {
-				scan_finish_hook();
-			}
-			if (update_listener) {
-				update_listener(LIBRARY_UPDATE_SCANNED, 0, 0, 0);
-			}
-		}
-		break;
-	case SCAN_UPDATE:
+	else if (scan_mode != SCAN_REORGANIZE)
 		update_run();
-		if (update_outcome == LIBRARY_UPDATE_FINISHED && !scan_cancel && !scan_db_failed) {
-			playlists_follow_library();
+
+	metadata_cache_flush();
+	uint32_t indexed = now_ms();
+	if (scan_mode != SCAN_REORGANIZE && !scan_cancel && !scan_db_failed) {
+		playlists_follow_library();
+		if (manual) {
+			scan_found = library_track_count();
+			if (update_listener)
+				update_listener(LIBRARY_UPDATE_SCANNED, 0, 0, 0);
+			if (scan_finish_hook)
+				scan_finish_hook();
+			if (!scan_cancel) {
+				pthread_mutex_lock(&db_lock);
+				exec("DELETE FROM ORGANIZE_STATE WHERE id=2");
+				pthread_mutex_unlock(&db_lock);
+			}
 		}
-		break;
-	case SCAN_REORGANIZE:
-		break;
+	}
+	albumart_scan_clear();
+	if (manual) {
+		struct statfs fs;
+		unsigned long type = statfs(scan_root, &fs) ? 0 : (unsigned long)fs.f_type;
+		printf("SCAN_PROFILE mode=%s fs=%lx batch=%d hits=%u parsed=%u tags=%ums insert=%ums commit=%ums "
+			   "walk=%ums join=%ums index=%ums total=%ums stopped=%d\n",
+			   scan_mode == SCAN_FULL ? "rebuild" : "incremental", type, scan_batch, profile.hits, profile.parsed,
+			   profile.tags_ms, profile.sql_ms, profile.commit_ms, profile.walk_ms, profile.join_ms, indexed - started,
+			   now_ms() - started, (int)scan_cancel);
 	}
 
 	set_scan_folder("");
@@ -5961,7 +6004,15 @@ static bool scan_launch(const char *root, scan_mode_t mode) {
 	}
 	scan_folders_load();
 	rules_load(&rules);
+	if (mode == SCAN_REFRESH && (!scope_matches() || !library_track_count() || !organized_as_set()))
+		mode = SCAN_FULL;
 	scan_mode = mode;
+	scan_batch = 200;
+#ifdef HOST_BUILD
+	const char *batch = getenv("MORPTHIS_SCAN_BATCH");
+	if (batch && (atoi(batch) == 50 || atoi(batch) == 100))
+		scan_batch = atoi(batch);
+#endif
 	scan_id_base = 0;
 	atomic_store_explicit(&scan_found, 0, memory_order_relaxed);
 	scan_cancel = false;
@@ -5990,12 +6041,16 @@ static bool scan_launch(const char *root, scan_mode_t mode) {
 	return true;
 }
 
-bool library_scan_start(const char *root) {
-	if (scan_running && scan_mode != SCAN_FULL) {
+static bool manual_scan(const char *root, bool rebuild) {
+	if (scan_running && (scan_mode == SCAN_UPDATE || scan_mode == SCAN_REORGANIZE ||
+						 library_scan_artwork_state(NULL, NULL)))
 		library_scan_stop_and_wait();
-	}
-	return scan_launch(root, SCAN_FULL);
+	return scan_launch(root, rebuild ? SCAN_FULL : SCAN_REFRESH);
 }
+
+bool library_scan_start(const char *root) { return manual_scan(root, false); }
+
+bool library_scan_rebuild(const char *root) { return manual_scan(root, true); }
 
 // Leaves the settings as they are now for the scan thread to file the index
 // under before it finishes. False when the thread is not running.
@@ -6061,6 +6116,8 @@ bool library_card_returned(const char *root) {
 	// A card filed under other settings -- changed while it was out, or a
 	// run stopped halfway -- is filed again: on its own, or after Detect
 	// changes.
+	if (scan_pending())
+		return library_scan_start(root);
 	bool unfiled = !organized_as_set();
 	if (!library_detect_changes()) {
 		return unfiled && library_organize_check();

@@ -46,6 +46,8 @@
 #define SCAN_NOTE_MIN 32
 
 lv_obj_t *libraryscan_screen;
+static lv_obj_t *pick_title;
+static bool rebuild;
 
 static lv_obj_t *count_label;
 static lv_obj_t *status_label;
@@ -136,23 +138,14 @@ static void poll_cb(lv_timer_t *timer) {
 
 	if (!library_scan_running()) {
 		lv_timer_pause(timer);
-		show_finished(found);
+		show_finished(library_track_count());
 		return;
 	}
 
-	// The artwork pass has the page to itself while it runs. The track count is
-	// final by then, and a number that stops moving for minutes reads as a
-	// stuck scan -- so the pass drives the same counter the scan itself used,
-	// with its own total under it.
-	int art_done = 0, art_total = 0;
-	if (library_scan_artwork_state(&art_done, &art_total)) {
-		show_count(art_done, true, art_total);
-
-		char line[64];
-		snprintf(line, sizeof(line), "%d%%", art_total ? art_done * 100 / art_total : 0);
-		if (strcmp(lv_label_get_text(progress_label), line))
-			lv_label_set_text(progress_label, line);
-		lv_obj_set_hidden(progress_label, false);
+	// The committed index is usable while artwork finishes.
+	if (library_scan_artwork_state(NULL, NULL)) {
+		lv_timer_pause(timer);
+		show_finished(found);
 		return;
 	}
 
@@ -204,8 +197,8 @@ static void cancel_cb(lv_event_t *e) {
 }
 
 void libraryscan_begin(void) {
-	// A pass from a previous run must not show through this one's counter.
-	library_scan_artwork_done();
+	bool full = rebuild;
+	rebuild = false;
 
 	// The reading is thrown away first, so the two lines are written again from
 	// whatever this run starts with -- nothing, and the scan's own sentence --
@@ -218,7 +211,7 @@ void libraryscan_begin(void) {
 	lv_obj_set_hidden(ok_button, true);
 	lv_obj_set_hidden(cancel_button, false);
 
-	if (!library_scan_start(sd_root)) {
+	if (!(full ? library_scan_rebuild(sd_root) : library_scan_start(sd_root))) {
 		// Nothing to scan (no card, or a scan is somehow already going).
 		lv_label_set_text(status_label, tr("no_card_to_scan"));
 		lv_obj_set_hidden(cancel_button, true);
@@ -464,7 +457,7 @@ static void pick_build(void) {
 	lv_obj_align(card, LV_ALIGN_CENTER, 0, cfg->top_bar_height / 2);
 
 	lv_obj_t *title = lv_label_create(card);
-	lv_label_set_text(title, tr("musicsettings_scan_the_music_library"));
+	pick_title = title;
 	lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
 	lv_obj_set_width(title, lv_pct(100));
 	lv_obj_add_style(title, &theme_style_text, 0);
@@ -612,10 +605,12 @@ static void pick_fill(void) {
 	pick_window_update();
 }
 
-void libraryscan_choose_folders(void) {
+static void choose_folders(bool full) {
+	rebuild = full;
 	if (!pick_veil) {
 		pick_build();
 	}
+	lv_label_set_text(pick_title, tr(full ? "musicsettings_rebuild" : "musicsettings_scan_music_library"));
 	pick_read_folders();
 	pick_load_selection();
 	pick_fill();
@@ -624,6 +619,9 @@ void libraryscan_choose_folders(void) {
 	lv_obj_set_hidden(pick_veil, false);
 	lv_obj_move_foreground(pick_veil);
 }
+
+void libraryscan_choose_folders(void) { choose_folders(false); }
+void libraryscan_choose_rebuild(void) { choose_folders(true); }
 
 // Both buttons sit at the same place at the bottom of the screen; only one is
 // ever visible.

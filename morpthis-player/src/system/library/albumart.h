@@ -2,10 +2,16 @@
 #define ALBUMART_H
 
 #include <stdbool.h>
+#include <stdio.h>
+bool albumart_locate(FILE *f, off_t size, off_t *offset, size_t *length);
 #include <stddef.h>
 #include <stdint.h>
 #include "src/system/image/art_input.h"
 
+// Thread-local hints live for one scan and its artwork pass only.
+void albumart_scan_folder(const char *dir);
+void albumart_scan_name(const char *dir, const char *name);
+void albumart_scan_clear(void);
 bool albumart_sidecar_path(const char *filepath, char *out, size_t size);
 bool albumart_open_range(const char *path, int candidate, art_input_t *in, off_t offset, size_t length);
 

@@ -1,4 +1,5 @@
 #include "cover.h"
+#include "coverloader.h"
 #include "artcache.h"
 #include "src/system/device/system.h"
 #include <fcntl.h>
@@ -1850,6 +1851,13 @@ void cover_free(cover_image_t *img) {
 #define THUMB_WAV_EPOCH "|w2"
 
 static sqlite3 *thumb_db;
+static sqlite3_stmt *meta_read, *meta_write;
+
+static void close_meta_statements(void) {
+	sqlite3_finalize(meta_read);
+	sqlite3_finalize(meta_write);
+	meta_read = meta_write = NULL;
+}
 // The thumbnail worker writes while the GUI thread may be reading, and a card
 // change closes and reopens the database under both: one connection, guarded by
 // this lock.
@@ -1985,6 +1993,7 @@ void cover_cache_reopen_if_replaced(void) {
 	pthread_mutex_lock(&thumb_db_lock);
 	if (thumb_db && thumb_db_path[0] && file_identity_changed(thumb_db_path, &thumb_db_identity)) {
 		printf("cover: %s was deleted or replaced; opening it again\n", thumb_db_path);
+		close_meta_statements();
 		sqlite3_close(thumb_db);
 		thumb_db = NULL;
 		char base[sizeof(thumb_db_base)];
@@ -2011,6 +2020,7 @@ void cover_set_cache_dir(const char *sd_root) {
 	pthread_mutex_lock(&thumb_db_lock);
 
 	if (thumb_db) {
+		close_meta_statements();
 		sqlite3_close(thumb_db);
 		thumb_db = NULL;
 	}
@@ -2183,95 +2193,85 @@ static void thumb_db_batch(bool begin) {
 // ---------------------------------------------------------------------------
 // The parsed tags of a track, in the same file as the pictures
 //
-// metadata.h explains why they are worth keeping. What matters here is that the
-// key is the artwork's key: same function, same file size and timestamp, so an
-// entry goes stale at exactly the moment a picture of the same track would.
-//
-// Box zero is the mark that says "tags": every picture is asked for at a box of
-// at least one pixel, so no picture was ever written under it.
-// ---------------------------------------------------------------------------
-
-static bool meta_key(char *out, size_t out_size, const char *path) {
-	return thumb_key(out, out_size, NULL, path, 0, false, false);
-}
-
-bool metadata_cache_load(const char *filepath, song_metadata_t *out) {
-	if (!filepath || !filepath[0] || !out) {
-		return false;
-	}
-
-	char key[32];
-	if (!meta_key(key, sizeof(key), filepath)) {
-		return false;
-	}
-
-	bool hit = false;
-	pthread_mutex_lock(&thumb_db_lock);
-	if (thumb_db) {
-		sqlite3_stmt *stmt = NULL;
-		if (sqlite3_prepare_v2(thumb_db, "SELECT blob FROM track_meta WHERE key=?1", -1, &stmt, NULL) == SQLITE_OK) {
-			sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
-			if (sqlite3_step(stmt) == SQLITE_ROW) {
-				const void *blob = sqlite3_column_blob(stmt, 0);
-				int size = sqlite3_column_bytes(stmt, 0);
-				// The struct itself, so a build that adds a field finds every
-				// old entry the wrong length and reads nothing out of it.
-				if (blob && size == (int)sizeof(*out)) {
-					memcpy(out, blob, sizeof(*out));
-					hit = true;
-				}
-			}
-			sqlite3_finalize(stmt);
-		}
-	}
-	pthread_mutex_unlock(&thumb_db_lock);
-	return hit;
-}
-
-// A scan parses every track it meets, and one commit each would be a journal
-// round-trip per track -- the very cost this table exists to avoid, moved into
-// the scan. The database is opened synchronous=OFF, so a commit is cheap, but
-// not free: they are grouped.
-#define META_STORE_BATCH 64
+// A scan stores the container details after the tags. Playback can use
+// either record length. Only complete records can skip a scan probe.
+#define META_STORE_BATCH 100
 static int meta_uncommitted;
 
-void metadata_cache_store(const char *filepath, const song_metadata_t *meta) {
-	if (!filepath || !filepath[0] || !meta) {
-		return;
-	}
+static bool valid_tags(const song_metadata_t *tags) {
+	return memchr(tags->title, 0, sizeof(tags->title)) && memchr(tags->artist, 0, sizeof(tags->artist)) &&
+		   memchr(tags->album, 0, sizeof(tags->album)) && memchr(tags->album_artist, 0, sizeof(tags->album_artist)) &&
+		   memchr(tags->genre, 0, sizeof(tags->genre)) && memchr(tags->series, 0, sizeof(tags->series)) &&
+		   memchr(tags->series_part, 0, sizeof(tags->series_part));
+}
 
-	char key[32];
-	if (!meta_key(key, sizeof(key), filepath)) {
-		return;
+static bool meta_access(const char *path, const struct stat *known, void *record, int bytes, bool store) {
+	if (!path || !*path || !record)
+		return false;
+	struct stat st;
+	if (!known) {
+		if (stat(path, &st))
+			return false;
+		known = &st;
 	}
-
+	// artcache_key normalizes the card prefix. Version the tag parser
+	// independently of the image decoder. A .tags file overrides audio tags.
+	uint64_t id = artcache_key(path, known->st_size, known->st_mtime, 1, 1, false);
+	if (!id)
+		return false;
+	id ^= (uint64_t)known->st_mtim.tv_nsec;
+	char side[600], key[40];
+	snprintf(side, sizeof(side), "%.560s.tags", path);
+	if (!stat(side, &st))
+		id ^= artcache_key(side, st.st_size, st.st_mtime, 1, 1, false) ^ (uint64_t)st.st_mtim.tv_nsec;
+	snprintf(key, sizeof(key), "tags2-%016llx", (unsigned long long)id);
+	bool ok = false;
 	pthread_mutex_lock(&thumb_db_lock);
 	if (thumb_db) {
-		// Joined rather than opened if something else is already writing --
-		// thumb_db_batch() above is the only other, and never at the same
-		// time, but a nested BEGIN is refused and asking is cheaper than
-		// knowing. A handle that is not in a transaction is also how a reopened
-		// cache starts, so the count goes back to zero with it.
-		if (sqlite3_get_autocommit(thumb_db)) {
-			meta_uncommitted = 0;
-			sqlite3_exec(thumb_db, "BEGIN", NULL, NULL, NULL);
-		}
-
-		sqlite3_stmt *stmt = NULL;
-		if (sqlite3_prepare_v2(thumb_db, "INSERT OR REPLACE INTO track_meta(key, blob) VALUES(?1, ?2)", -1, &stmt,
-							   NULL) == SQLITE_OK) {
+		sqlite3_stmt **slot = store ? &meta_write : &meta_read;
+		if (!*slot)
+			sqlite3_prepare_v2(thumb_db, store ? "INSERT OR REPLACE INTO track_meta(key,blob) VALUES(?1,?2)"
+											  : "SELECT blob FROM track_meta WHERE key=?1", -1, slot, NULL);
+		sqlite3_stmt *stmt = *slot;
+		if (stmt) {
 			sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
-			sqlite3_bind_blob(stmt, 2, meta, (int)sizeof(*meta), SQLITE_TRANSIENT);
-			sqlite3_step(stmt); // a failure only costs a future re-read
-			sqlite3_finalize(stmt);
-		}
-
-		if (++meta_uncommitted >= META_STORE_BATCH) {
-			sqlite3_exec(thumb_db, "COMMIT", NULL, NULL, NULL);
-			meta_uncommitted = 0;
+			if (store) {
+				if (sqlite3_get_autocommit(thumb_db)) {
+					meta_uncommitted = 0;
+					sqlite3_exec(thumb_db, "BEGIN", NULL, NULL, NULL);
+				}
+				sqlite3_bind_blob(stmt, 2, record, bytes, SQLITE_STATIC);
+				ok = sqlite3_step(stmt) == SQLITE_DONE;
+				if (++meta_uncommitted >= META_STORE_BATCH) {
+					sqlite3_exec(thumb_db, "COMMIT", NULL, NULL, NULL);
+					meta_uncommitted = 0;
+				}
+			} else if (sqlite3_step(stmt) == SQLITE_ROW) {
+				const void *data = sqlite3_column_blob(stmt, 0);
+				int n = sqlite3_column_bytes(stmt, 0);
+				if (data && (n == bytes || n == (int)sizeof(scan_metadata_t)) && valid_tags(data)) {
+					memcpy(record, data, bytes);
+					ok = true;
+				}
+			}
+			sqlite3_reset(stmt);
+			sqlite3_clear_bindings(stmt);
 		}
 	}
 	pthread_mutex_unlock(&thumb_db_lock);
+	return ok;
+}
+
+bool metadata_scan_cache(const char *path, const struct stat *st, scan_metadata_t *entry, bool store) {
+	return meta_access(path, st, entry, sizeof(*entry), store);
+}
+
+bool metadata_cache_load(const char *path, song_metadata_t *out) {
+	return meta_access(path, NULL, out, sizeof(*out), false);
+}
+
+void metadata_cache_store(const char *path, const song_metadata_t *meta) {
+	meta_access(path, NULL, (void *)meta, sizeof(*meta), true);
 }
 
 void metadata_cache_flush(void) {
@@ -2714,6 +2714,7 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 	int offset = 0;
 	uint64_t started = now_ms();
 	bool wrote = false;
+	uint64_t decode_ms = 0, sync_ms = 0;
 
 	// Shown before the first decode, so the page stops naming the last file the
 	// scan read and says what is happening now.
@@ -2772,6 +2773,8 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 							.fit = j ? COVER_FIT_COVER : COVER_FIT_CONTAIN};
 					}
 				}
+				if (n)
+					coverloader_yield_to_ui();
 				if (n && i + 1 < batch.count) {
 					int fd = open(batch.paths[i + 1], O_RDONLY | O_CLOEXEC);
 					if (fd >= 0) {
@@ -2780,7 +2783,9 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 					}
 				}
 				if (n) {
+					uint64_t before = now_ms();
 					cover_build_t result = build_from_sources(path, false, reqs, n, images, NULL);
+					decode_ms += now_ms() - before;
 					for (int j = 0; j < n; ++j) {
 						if (images[j].pixels) {
 							wrote = true;
@@ -2813,8 +2818,11 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 			}
 
 			if (done % PRECACHE_COMMIT_EVERY == 0) {
-				if (wrote)
+				if (wrote) {
+					uint64_t before = now_ms();
 					artcache_batch_flush();
+					sync_ms += now_ms() - before;
+				}
 				wrote = false;
 				thumb_db_batch(false);
 				thumb_db_batch(true);
@@ -2825,8 +2833,11 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 	}
 
 	thumb_db_batch(false);
-	if (wrote)
+	if (wrote) {
+		uint64_t before = now_ms();
 		artcache_batch_flush();
+		sync_ms += now_ms() - before;
+	}
 
 	free(batch.paths);
 	library_index_close(ix);
@@ -2835,7 +2846,8 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 
 	// The measurement that matters for deciding whether this stays in the scan:
 	// what it cost, and how much of it was work at all rather than cache hits.
-	fprintf(stderr, "cover: album artwork pass: %d rendered, %d sleeves, %d albums in %llu ms\n", made, sleeves, done,
-			(unsigned long long)(now_ms() - started));
+	fprintf(stderr, "cover: album artwork pass: %d rendered, %d sleeves, %d albums in %llu ms decode=%llums sync=%llums\n",
+			made, sleeves, done, (unsigned long long)(now_ms() - started), (unsigned long long)decode_ms,
+			(unsigned long long)sync_ms);
 	return made;
 }

@@ -1298,6 +1298,11 @@ static void screen_loaded_cb(lv_event_t *e) {
 
 // The row asks which folders first; the scan page opens only from there,
 // which is why it carries no chevron.
+static void rebuild_row_cb(lv_event_t *e) {
+	(void)e;
+	libraryscan_choose_rebuild();
+}
+
 static void scan_row_cb(lv_event_t *e) {
 	(void)e;
 	libraryscan_choose_folders();
@@ -1496,6 +1501,7 @@ static void build_scan_page(gui_config_t *cfg) {
 	settingsrow_title_corner_slots(settingsrow_page_title(scan_screen), cfg, 0);
 
 	settingsrow_action(container, "musicsettings_scan_music_library", scan_row_cb, NULL);
+	settingsrow_action(container, "musicsettings_rebuild", rebuild_row_cb, NULL);
 
 	settingsrow_toggle(container, "musicsettings_do_not_ignore_articles", &keep_articles_switch, keep_articles_cb);
 	if (!library_skip_articles()) {

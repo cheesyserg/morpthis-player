@@ -2,6 +2,9 @@
 #define METADATA_H
 
 #include <stdbool.h>
+#include <stdio.h>
+#include <sys/stat.h>
+struct mp4_file;
 
 typedef struct {
 	char title[256];
@@ -52,6 +55,18 @@ typedef struct {
 // one: a record where only some of the files carry the tag must not split
 // into two shelves.
 void metadata_read(const char *filepath, song_metadata_t *out);
+typedef struct {
+	song_metadata_t tags;
+	int rate, bits;
+	bool alac, wav_markers;
+	off_t art_start;
+	size_t art_bytes;
+} scan_metadata_t;
+
+// Borrow the scanner's open container for tag parsing and format details.
+void metadata_read_open(const char *filepath, song_metadata_t *out, FILE *file, struct mp4_file *mp4,
+						scan_metadata_t *info);
+bool metadata_scan_cache(const char *path, const struct stat *st, scan_metadata_t *entry, bool store);
 
 // The artist to show for the track. By default the album's artist when the
 // tags have one, since that is the name the record is filed under -- except on
