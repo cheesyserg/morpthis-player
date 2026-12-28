@@ -93,8 +93,7 @@ static lv_timer_t *progress_slider_timer;
 //   - the card writes a track start notes (device_state_bookkeeping_tick).
 //
 // Neither is lost. The cover loader keeps the pair until it is collected, and
-// the bookkeeping keeps its queue; the arrival of the slide simply wakes the
-// poll so they are picked up on the next pass.
+// the bookkeeping keeps its queue. The slide collects ready art on arrival.
 static bool sheet_travelling;
 
 // Runs only while a sleep timer is counting, which is the only time there is
@@ -833,24 +832,9 @@ static void set_progress_label(double current_secs, double total_secs) {
 
 // True while a decode is in flight at the worker.
 static bool cover_request_outstanding;
+static uint32_t cover_requested_at;
 
-// What the artwork on screen IS, as cover_source_id() reports it, so the next
-// track can be asked "the same picture?" before anything is thrown away. 0 when
-// it is not known -- the answer has not come back yet, or there is no artwork.
-static uint64_t cover_shown_id;
-
-// The id of the picture now being decoded, when it was already known before the
-// decode was asked for. Saves hashing the same file twice.
-static uint64_t cover_incoming_id;
-
-// Hashing never happens on this thread: it reads the picture out of the file,
-// which is the work the loader exists to keep off the interface. So there is a
-// question outstanding, and two reasons to have asked it.
-static enum {
-	COVER_ID_IDLE,
-	COVER_ID_NEW_TRACK, // is the next track's picture the one already up?
-	COVER_ID_MEASURE,   // what is the picture that just went up?
-} cover_id_state;
+static cover_identity_t cover_shown_id;
 
 // With artwork loaded the controls sit on the always-dark blurred backdrop,
 // so the chrome -- titles, clocks, transport glyphs, the chevron -- is light.
@@ -965,12 +949,6 @@ static char cover_shown_path[512];
 
 static void reload_cover(const char *filepath);
 
-// Shows the placeholder and asks the worker for the album art of `filepath`.
-// Nothing is read or decoded here: on the X1600E that work is seconds long,
-// and doing it on this thread at every track change -- including the automatic
-// one when a song ends -- froze whatever the user was doing at that moment,
-// the file browser most of all. The finished pictures are collected by
-// apply_cover_result() from the progress timer tick.
 // Rec. 601 luma, which is what "how bright does this look" means to an eye and
 // not to a sum of three channels.
 static int luma_of(int r, int g, int b) { return (r * 299 + g * 587 + b * 114) / 1000; }
@@ -3027,6 +3005,7 @@ static void update_layout(const device_state_t *state) {
 	// which is a setting the user has just touched.
 	if ((studio != backdrop_is_studio || immersive != cover_shape_immersive || poster != cover_shape_poster) &&
 		cover_shown_path[0]) {
+		cover_shown_id = (cover_identity_t){0}; // new crop or backdrop
 		reload_cover(cover_shown_path);
 	}
 }
@@ -3389,13 +3368,11 @@ static void drop_cover(bool forget_tone) {
 	cover_clear_now(true);
 }
 
-// Throws away what is on screen and asks for the artwork of `filepath`. The
-// half of refresh_cover() that runs once it is known that the picture really is
-// changing.
-static void reload_cover(const char *filepath) {
-	drop_cover(!filepath || !filepath[0]);
+static void apply_cover_result(void *unused);
 
+static void reload_cover(const char *filepath) {
 	if (filepath && filepath[0]) {
+		drop_cover(false);
 		backdrop_is_studio = layout_studio_now;
 		backdrop_is_band = layout_immersive_now;
 		backdrop_is_full = backdrop_fills_screen() && !backdrop_is_band;
@@ -3429,45 +3406,21 @@ static void reload_cover(const char *filepath) {
 		// page repaints, which costs more than the decode it saved. The decoder
 		// no longer works at this size anyway (see build_images): a backdrop is
 		// only decoded to the half-size copy its blur is made from.
+		cover_requested_at = lv_tick_get();
 		coverloader_request_player(filepath, cover_w, cover_h, backdrop_w,
-								   backdrop_is_full ? backdrop_studio_h : backdrop_h);
+								   backdrop_is_full ? backdrop_studio_h : backdrop_h, cover_shown_id, apply_cover_result);
 		cover_request_outstanding = true;
-
-		// The collector rides on the progress timer; make sure it is ticking
-		// even when nothing is playing (paused player, theme change).
-		lv_timer_resume(progress_slider_timer);
 	} else {
-		cover_request_outstanding = false;
+		player_release_artwork();
 	}
 }
 
-// A track change.
-//
-// The next track of a record carries the record's cover, and so does the next
-// file in a folder that keeps its picture beside the music. Decoding it again
-// is a second of this processor's time for a picture that does not change, and
-// the cover blinking out to the placeholder and back is the part the user sees.
-//
-// So nothing is thrown away yet: the loader is asked what the new track's
-// artwork is -- which it answers by reading the picture, not by decoding it --
-// and only an answer that differs from what is on screen costs anything. When
-// it does differ the old cover stays up for the one poll that takes, which
-// still reads better than a placeholder in the gap.
 static void refresh_cover(const char *filepath) {
 	if (!cover_img)
 		return;
 
 	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", filepath ? filepath : "");
 
-	if (cover_shown_id != 0 && current_cover.pixels && filepath && filepath[0]) {
-		cover_id_state = COVER_ID_NEW_TRACK;
-		coverloader_request_player_id(filepath);
-		lv_timer_resume(progress_slider_timer);
-		return;
-	}
-
-	cover_id_state = COVER_ID_IDLE;
-	cover_incoming_id = 0;
 	reload_cover(filepath);
 }
 
@@ -3479,9 +3432,7 @@ void player_release_artwork(void) {
 	drop_cover(true);
 	coverloader_release_player();
 	cover_shown_path[0] = '\0';
-	cover_shown_id = 0;
-	cover_incoming_id = 0;
-	cover_id_state = COVER_ID_IDLE;
+	cover_shown_id = (cover_identity_t){0};
 	cover_request_outstanding = false;
 }
 
@@ -3491,41 +3442,10 @@ void player_refresh_artwork(void) {
 	refresh_cover(state.current_file);
 }
 
-// The answer to whichever question was asked, picked up on the progress poll.
-static void apply_cover_id_result(void) {
-	if (cover_id_state == COVER_ID_IDLE) {
-		return;
-	}
-	uint64_t id = 0;
-	bool finished = false;
-	coverloader_take_player_id(&id, &finished);
-	if (!finished) {
-		return;
-	}
-
-	if (cover_id_state == COVER_ID_MEASURE) {
-		cover_id_state = COVER_ID_IDLE;
-		cover_shown_id = id;
-		return;
-	}
-
-	cover_id_state = COVER_ID_IDLE;
-
-	// The same picture: the cover, the backdrop, the sleeve colour and the
-	// chrome all stay exactly as they are. This is the whole point.
-	if (id != 0 && id == cover_shown_id) {
-		return;
-	}
-
-	// Different, and its id is already known: the decode does not have to be
-	// asked what it produced.
-	cover_incoming_id = id;
-	reload_cover(cover_shown_path);
-}
-
-// Picks up the worker's finished artwork, if any. Runs on the UI thread from
-// the progress timer, so touching widgets here is allowed.
-static void apply_cover_result(void) {
+// Called on the UI thread after the worker posts, on sheet arrival,
+// and as a fallback on the progress poll if the post queue was full.
+static void apply_cover_result(void *unused) {
+	(void)unused;
 	if (!cover_request_outstanding) {
 		return;
 	}
@@ -3533,31 +3453,26 @@ static void apply_cover_result(void) {
 	// The sheet is in the air. A picture landing now is a full-panel repaint
 	// stacked on one of the animation's own frames, which is the one thing that
 	// makes this slide stutter. Nothing is consumed by waiting: the loader keeps
-	// the pair, and sheet_arrived_cb() wakes this timer the moment it lands.
+	// the pair, and sheet_arrived_cb() collects it the moment it lands.
 	if (sheet_travelling) {
 		return;
 	}
 
 	cover_image_t new_cover, new_backdrop;
 	bool finished = false;
-	bool has_cover = coverloader_take_player(&new_cover, &new_backdrop, &finished);
+	bool has_cover = coverloader_take_player(&new_cover, &new_backdrop, &finished, &cover_shown_id);
 
 	if (!finished) {
 		return; // still decoding; the placeholder stays up
 	}
 	cover_request_outstanding = false;
+	DEBUG_ERR("cover: %s in %u ms from request to UI\n",
+			  !has_cover ? "missing" : new_cover.pixels ? "loaded" : "reused",
+			  (unsigned)lv_tick_elaps(cover_requested_at));
 
 	if (has_cover) {
-		// What is now on screen, so the next track can be asked whether its
-		// artwork is this same picture. Usually known already; when it is not
-		// -- the first cover after the player opens, a station's icon -- the
-		// loader is asked, because working the id out reads the file and this
-		// is the interface thread.
-		cover_shown_id = cover_incoming_id;
-		if (cover_shown_id == 0 && cover_shown_path[0]) {
-			cover_id_state = COVER_ID_MEASURE;
-			coverloader_request_player_id(cover_shown_path);
-		}
+		if (!new_cover.pixels)
+			return; // same picture and geometry
 
 		// The picture on the page -- if there is one -- is the one this replaces,
 		// and its buffer has to outlive every widget that still points at it.
@@ -3624,7 +3539,7 @@ static void apply_cover_result(void) {
 		cover_serial++;
 	}
 	if (!has_cover) {
-		cover_shown_id = 0; // nothing to compare the next track against
+		cover_shown_id = (cover_identity_t){0}; // nothing to compare the next track against
 		// Nothing arrived, so nothing replaced the picture reload_cover() left
 		// standing: this is the one track change that pays for a teardown. Its
 		// sleeve colour goes with it -- everything on the page belonged to it,
@@ -3634,7 +3549,6 @@ static void apply_cover_result(void) {
 	if (lyrics_progress > 0) {
 		lyrics_look(true); // Studio's backdrop has arrived, or there is none
 	}
-	cover_incoming_id = 0;
 
 	// Studio draws both of these itself -- the sleeve smaller and the blurred
 	// copy across the whole screen -- so it is told here, where they land,
@@ -3651,6 +3565,12 @@ static void apply_cover_result(void) {
 // buffer behind it is only handed back once every widget has let go, and the
 // descriptor always describes the pixels it points at.
 const lv_image_dsc_t *player_cover_image(void) { return current_cover.pixels ? &current_cover.dsc : NULL; }
+
+#ifdef HOST_BUILD
+bool player_artwork_pending(void) {
+	return cover_request_outstanding;
+}
+#endif
 
 uint32_t player_cover_serial(void) { return cover_serial; }
 
@@ -4400,8 +4320,7 @@ static void smooth_timer_cb(lv_timer_t *timer) {
 
 static void progress_slider_timer_cb(lv_timer_t *timer) {
 	(void)timer;
-	apply_cover_id_result(); // "is the new track's picture the one already up?"
-	apply_cover_result();	 // artwork the worker has finished since last tick
+	apply_cover_result(NULL);
 	update_progress();
 	// The play count and the queue position a track start noted: card writes,
 	// and this is the pass with nothing else to do -- except while the sheet is
@@ -4649,8 +4568,7 @@ static void sheet_arrived_cb(lv_anim_t *a) {
 		sheet_cover_page();
 	}
 	sheet_travelling = false;
-	// Whatever was held for the duration of the slide has a pass of its own
-	// now; the artwork collector rides this timer, so waking it is all it takes.
+	apply_cover_result(NULL);
 	if (progress_slider_timer) {
 		lv_timer_resume(progress_slider_timer);
 	}

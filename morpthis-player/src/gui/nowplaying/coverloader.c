@@ -1,4 +1,5 @@
 #include "coverloader.h"
+#include "src/gui/shell/gui.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -43,23 +44,12 @@ typedef struct {
 	bool found;
 	cover_image_t first;
 	cover_image_t second;
+	cover_identity_t identity;
+	void (*ready)(void *);
 } dual_job_t;
 
 typedef bool (*dual_loader_t)(const char *path, int w, int h, cover_image_t *first_out, int second_w,
 							  int second_h, cover_image_t *second_out);
-
-// The "what is it" job: the same newest-wins discipline as the others, with
-// one number for an answer instead of two pictures.
-typedef struct {
-	char path[512];
-	uint32_t generation;
-	bool pending;
-	bool running;
-	bool done;
-	uint64_t id;
-} id_job_t;
-
-static id_job_t player_id_job;
 
 static dual_job_t player_job;
 static dual_job_t saver_job;
@@ -163,18 +153,23 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 	int fw = job->first_w, fh = job->first_h;
 	int sw = job->second_w, sh = job->second_h;
 	uint32_t generation = job->generation;
+	cover_identity_t identity = job->identity;
+	void (*ready)(void *) = job->ready;
 
 	job->pending = false;
 	job->running = true;
 	pthread_mutex_unlock(&lock);
 
 	cover_image_t first, second;
-	bool found = load(path, fw, fh, &first, sw, sh, &second);
+	bool found = job == &player_job
+					 ? cover_load_player_images(path, fw, fh, &first, sw, sh, &second, &identity)
+					 : load(path, fw, fh, &first, sw, sh, &second);
 
 	pthread_mutex_lock(&lock);
 	job->running = false;
 
 	if (job->generation != generation) {
+		ready = NULL;
 		// Another track (or another picture) was asked for while this one
 		// decoded. Nobody wants it. Freed whatever the verdict was: the loaders
 		// fill the second image even when they report failure, so gating this on
@@ -182,6 +177,7 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 		cover_free(&first);
 		cover_free(&second);
 	} else {
+		job->identity = identity;
 		job->done = true;
 		job->found = found;
 		job->first = first;
@@ -194,6 +190,9 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 		}
 	}
 	pthread_mutex_unlock(&lock);
+	// Post a wakeup only. The GUI takes the latest generation under lock.
+	if (ready)
+		gui_post(ready, NULL);
 }
 
 static void *worker(void *arg) {
@@ -225,39 +224,16 @@ static void *worker(void *arg) {
 
 		pthread_mutex_lock(&lock);
 
-		while (next_pending() < 0 && !(player_id_job.pending && !player_id_job.running) &&
+		while (next_pending() < 0 &&
 			   !(player_job.pending && !player_job.running) && !(saver_job.pending && !saver_job.running) &&
 			   !(frame_job.pending && !frame_job.running)) {
 			pthread_cond_wait(&wakeup, &lock);
 		}
 
-		// First of all: the question that can spare every other piece of work
-		// on this list. It reads a picture and hashes it, which is a fraction
-		// of what decoding one costs.
-		if (player_id_job.pending && !player_id_job.running) {
-			char path[sizeof(player_id_job.path)];
-			memcpy(path, player_id_job.path, sizeof(path));
-			uint32_t generation = player_id_job.generation;
-			player_id_job.pending = false;
-			player_id_job.running = true;
-			pthread_mutex_unlock(&lock);
-
-			uint64_t id = cover_source_id(path);
-
-			pthread_mutex_lock(&lock);
-			player_id_job.running = false;
-			if (player_id_job.generation == generation) {
-				player_id_job.id = id;
-				player_id_job.done = true;
-			}
-			pthread_mutex_unlock(&lock);
-			continue;
-		}
-
 		// The player's artwork is the picture the user is actually looking
 		// at; it goes before any list thumbnail.
 		if (player_job.pending && !player_job.running) {
-			run_dual_job(&player_job, cover_load_player_images); // returns unlocked
+			run_dual_job(&player_job, NULL); // returns unlocked
 			continue;
 		}
 
@@ -387,12 +363,6 @@ void coverloader_release(int slot_index) {
 void coverloader_release_player(void) {
 	pthread_mutex_lock(&lock);
 	dual_discard(&player_job);
-	// The "what is it" job holds only a number, but a stale answer must not
-	// land after its caller has gone.
-	player_id_job.generation++;
-	player_id_job.pending = false;
-	player_id_job.done = false;
-	player_id_job.id = 0;
 	pthread_mutex_unlock(&lock);
 }
 
@@ -460,7 +430,7 @@ static void dual_discard(dual_job_t *job) {
 }
 
 static void dual_request(dual_job_t *job, const char *path, int first_w, int first_h, int second_w,
-						 int second_h) {
+						 int second_h, cover_identity_t shown, void (*ready)(void *)) {
 	if (!path) {
 		return;
 	}
@@ -469,6 +439,8 @@ static void dual_request(dual_job_t *job, const char *path, int first_w, int fir
 	dual_discard(job);
 
 	snprintf(job->path, sizeof(job->path), "%s", path);
+	job->identity = shown;
+	job->ready = ready;
 	job->first_w = first_w;
 	job->first_h = first_h;
 	job->second_w = second_w;
@@ -479,7 +451,7 @@ static void dual_request(dual_job_t *job, const char *path, int first_w, int fir
 	pthread_mutex_unlock(&lock);
 }
 
-static bool dual_take(dual_job_t *job, cover_image_t *first, cover_image_t *second, bool *finished) {
+static bool dual_take(dual_job_t *job, cover_image_t *first, cover_image_t *second, bool *finished, cover_identity_t *id) {
 	if (finished) {
 		*finished = false;
 	}
@@ -500,6 +472,8 @@ static bool dual_take(dual_job_t *job, cover_image_t *first, cover_image_t *seco
 
 	bool found = job->found;
 	if (found) {
+		if (id)
+			*id = job->identity;
 		*first = job->first;
 		first->dsc.data = first->pixels;
 		*second = job->second;
@@ -525,50 +499,21 @@ static bool dual_take(dual_job_t *job, cover_image_t *first, cover_image_t *seco
 	return found;
 }
 
-void coverloader_request_player(const char *path, int cover_w, int cover_h, int backdrop_w, int backdrop_h) {
-	dual_request(&player_job, path, cover_w, cover_h, backdrop_w, backdrop_h);
+void coverloader_request_player(const char *path, int cover_w, int cover_h, int backdrop_w, int backdrop_h,
+								cover_identity_t shown, void (*ready)(void *)) {
+	dual_request(&player_job, path, cover_w, cover_h, backdrop_w, backdrop_h, shown, ready);
 }
 
-bool coverloader_take_player(cover_image_t *cover, cover_image_t *backdrop, bool *finished) {
-	return dual_take(&player_job, cover, backdrop, finished);
-}
-
-void coverloader_request_player_id(const char *path) {
-	pthread_mutex_lock(&lock);
-	player_id_job.generation++;
-	player_id_job.done = false;
-	player_id_job.id = 0;
-	snprintf(player_id_job.path, sizeof(player_id_job.path), "%s", path ? path : "");
-	player_id_job.pending = true;
-	pthread_cond_signal(&wakeup);
-	pthread_mutex_unlock(&lock);
-}
-
-bool coverloader_take_player_id(uint64_t *id, bool *finished) {
-	if (finished) {
-		*finished = false;
-	}
-	pthread_mutex_lock(&lock);
-	bool done = player_id_job.done;
-	if (done) {
-		if (id) {
-			*id = player_id_job.id;
-		}
-		player_id_job.done = false;
-		if (finished) {
-			*finished = true;
-		}
-	}
-	pthread_mutex_unlock(&lock);
-	return done;
+bool coverloader_take_player(cover_image_t *cover, cover_image_t *backdrop, bool *finished, cover_identity_t *id) {
+	return dual_take(&player_job, cover, backdrop, finished, id);
 }
 
 void coverloader_request_screensaver(const char *path, int w, int h, int strip_w, int strip_h) {
-	dual_request(&saver_job, path, w, h, strip_w, strip_h);
+	dual_request(&saver_job, path, w, h, strip_w, strip_h, (cover_identity_t){0}, NULL);
 }
 
 bool coverloader_take_screensaver(cover_image_t *image, cover_image_t *strip, bool *finished) {
-	return dual_take(&saver_job, image, strip, finished);
+	return dual_take(&saver_job, image, strip, finished, NULL);
 }
 
 void coverloader_release_screensaver(void) {
@@ -577,11 +522,13 @@ void coverloader_release_screensaver(void) {
 	pthread_mutex_unlock(&lock);
 }
 
-void coverloader_request_frame(const char *path, int w, int h) { dual_request(&frame_job, path, w, h, 0, 0); }
+void coverloader_request_frame(const char *path, int w, int h) {
+	dual_request(&frame_job, path, w, h, 0, 0, (cover_identity_t){0}, NULL);
+}
 
 bool coverloader_take_frame(cover_image_t *image, bool *finished) {
 	cover_image_t unused = {0};
-	bool found = dual_take(&frame_job, image, &unused, finished);
+	bool found = dual_take(&frame_job, image, &unused, finished, NULL);
 	// Empty by construction (see load_framed), and freed regardless: the job
 	// keeps nothing once a result has been handed over, and neither may this.
 	if (found) {

@@ -18,6 +18,7 @@ This is not an official TempoTec or HiBy release. **The port has been tested on 
 - [Install or restore firmware](#install-or-restore-firmware)
 - [Last.fm credentials](#lastfm-credentials)
 - [Build from source](#build-from-source)
+- [Run the V1 artwork simulator](#run-the-v1-artwork-simulator)
 - [Project files and documentation](#project-files-and-documentation)
 - [Credits](#credits)
 
@@ -124,6 +125,22 @@ Subsonic is an app now: copy `subsonic.pkgmerp` to `Apps/pkgmerps/` on the card 
 The app browses artists, albums, folders, playlists, genres, starred, random and newest, has a letter keyboard for server search, and can star the current track. Quality is MP3 256/320 or lossless FLAC (server transcoding). Server, account and TLS settings live in `Apps/merp_data/subsonic/settings.json`; see the app's README for the file format and the device notes.
 
 The Subsonic app uses the player's raw PCM output (`morpthis_audio_open_ex`/`write_pcm`), so playback, pause, next/previous and the player's volume all go through the same DAC path as local music. A 24-bit FLAC is written as 32-bit left-justified and reaches the DAC as S24, the same depth the local player gives a hi-res file. Pressing BACK while music is loaded leaves the app playing in the background, with the status-bar indicator still lit; its queue is not saved across reboots.
+
+## Run the V1 artwork simulator
+
+From the player repository on Linux or WSL with the host build dependencies installed, run the real LVGL player in a 240×320 SDL window.
+
+```sh
+cd morpthis-player
+make host -j4
+python3 tools/cover_demo.py
+python3 tools/cover_demo.py --headless --layout 3
+python3 tools/cover_demo.py /path/to/song.flac /path/to/another.mp3
+```
+
+Each run uses temporary settings and a fresh thumbnail database. With no tracks supplied, the demo checks a small cover, immediate reuse, a large cover, missing artwork and a return to the first track. Layouts 0 through 4 select Standard, Waveform, Studio, Immersive and Poster. To explore freely, run `MORPTHIS_PANEL=240x320 ./morpthis_player_host` and use the mouse for touch.
+
+The demo measures elapsed time from paused track restore until the UI accepts artwork or a placeholder. Panel scanout happens separately. The host CPU and filesystem differ from the V1. On the device, enable logging and compare the `cover:` decode, request-to-UI and artwork change timings to separate slow image processing from the cost of drawing the frame.
 
 ## Project files and documentation
 

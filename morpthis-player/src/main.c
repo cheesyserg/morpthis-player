@@ -3042,6 +3042,14 @@ int main(int argc, char **argv) {
 	mallopt(M_TRIM_THRESHOLD, 128 * 1024);
 	signal(SIGINT, sigint_handler);
 
+#ifdef HOST_BUILD
+	// Keep benchmark output separate from the firmware's redirected logs.
+	bool demo = argc > 2 && strcmp(argv[1], "--cover-demo") == 0;
+	int report = demo ? dup(STDOUT_FILENO) : -1;
+	int track = 2;
+	uint32_t started = 0, settled = 0, prior_serial = 0;
+	bool waiting = false;
+#endif
 	logging_init();
 
 	printf("Starting morpthis_player...\n");
@@ -3559,9 +3567,31 @@ int main(int argc, char **argv) {
 	uint32_t swap_ms = 0;
 	bool swap_pending = false;
 	while (running) {
+#ifdef HOST_BUILD
+		// Exercise the same paused restore, sheet and worker used on the device.
+		if (demo && !waiting && (!settled || lv_tick_elaps(settled) >= 750)) {
+			if (track == argc)
+				break;
+			prior_serial = player_cover_serial();
+			started = lv_tick_get();
+			player_restore_track(argv[track], 0);
+			if (track == 2)
+				player_sheet_open();
+			waiting = true;
+		}
+#endif
 		ui_heartbeat++;
 		uint32_t pass_started = custom_tick_get();
 		uint32_t time_till_next = lv_timer_handler();
+#ifdef HOST_BUILD
+		if (waiting && !player_artwork_pending()) {
+			dprintf(report, "%u ms to artwork ready (%s) %s\n", lv_tick_elaps(started),
+					!player_cover_image() ? "placeholder" : player_cover_serial() == prior_serial ? "reused" : "cover",
+					argv[track++]);
+			settled = lv_tick_get();
+			waiting = false;
+		}
+#endif
 		// Read every pass so the total never carries over into the next one.
 		uint32_t flush_us = fb_flush_us_take();
 

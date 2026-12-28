@@ -55,31 +55,18 @@ bool cover_load_image_file(const char *path, int box_w, int box_h, cover_fit_t f
 // it; `out_w` and `out_h` receive the size actually produced.
 uint8_t *cover_load_image_rgb(const char *path, int box_w, int box_h, cover_fit_t fit, int *out_w, int *out_h);
 
-// What the artwork for this file IS, as one number, without decoding it.
-//
-// The player asks this before it throws a cover away: two tracks of the same
-// album carry the same picture, and there is no reason to decode it, resample
-// it and blur it again for the second one -- which is a second of work on this
-// processor and a cover that blinks out and back for no change at all.
-//
-// The answer is about the BYTES and not about the folder or the album tag, so
-// it is right in the cases a tag cannot settle: a picture embedded identically
-// in every track of a record, a cover.jpg that all the tracks of a folder fall
-// back to, and a compilation whose tracks really do carry different pictures.
-// Whichever source would answer for the artwork is the one hashed, so a
-// picture that cannot be decoded compares as itself and both tracks fall back
-// to the same place.
-//
-// 0 means there is no artwork at all. Cheap: it reads the picture but never
-// decodes it, and hashes its size with a slice of each end.
-uint64_t cover_source_id(const char *filepath);
+// Keep both identities so a freshly decoded sleeve can be reused when
+// the next request hits its disk cache entry or carries the same source.
+typedef struct {
+	uint64_t cache_key;
+	uint64_t source;
+} cover_identity_t;
 
 // Decodes the artwork once and builds both images the player screen needs: the
 // artwork itself, and the upside-down blurred copy drawn behind the controls.
-// Either output may be skipped by passing NULL for its size. Returns false if
-// the track has no artwork at all, leaving both outputs zeroed.
+// On reuse, returns true with empty images and the existing identity.
 bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, cover_image_t *cover_out,
-							  int backdrop_w, int backdrop_h, cover_image_t *backdrop_out);
+							  int backdrop_w, int backdrop_h, cover_image_t *backdrop_out, cover_identity_t *identity);
 
 // The two pictures the screensaver needs from one photograph: the picture
 // itself filling the screen, and the blurred block along the bottom that the

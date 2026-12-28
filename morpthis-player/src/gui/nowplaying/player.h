@@ -8,6 +8,10 @@
 
 extern lv_obj_t *player_screen;
 
+#ifdef HOST_BUILD
+bool player_artwork_pending(void);
+#endif
+
 void player_init(gui_config_t *cfg);
 
 // Start playing the given file and switch its now-playing info in the UI.

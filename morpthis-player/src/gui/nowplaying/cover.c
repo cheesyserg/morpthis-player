@@ -1015,27 +1015,23 @@ bool cover_blur_copy(const cover_image_t *src, cover_image_t *out) {
 	return cover_blur_fill(src, (int)src->dsc.header.w, (int)src->dsc.header.h, out);
 }
 
-bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image_t *out) {
-	if (!out) {
-		return false;
-	}
-	memset(out, 0, sizeof(*out));
+static uint8_t *unpack_rgb(const cover_image_t *src) {
 	if (!src || !src->pixels) {
-		return false;
+		return NULL;
 	}
 
 	int w = (int)src->dsc.header.w;
 	int h = (int)src->dsc.header.h;
 	int stride = (int)src->dsc.header.stride / 2;
 	if (w < 2 || h < 2 || stride < w) {
-		return false;
+		return NULL;
 	}
 
 	// Back out to RGB888: the blur and the resampler both work there, and five
 	// and six bit channels have nowhere to put the intermediate values.
 	uint8_t *rgb = malloc((size_t)w * h * 3);
 	if (!rgb) {
-		return false;
+		return NULL;
 	}
 	for (int y = 0; y < h; y++) {
 		const uint16_t *row = (const uint16_t *)src->pixels + (size_t)y * stride;
@@ -1049,6 +1045,19 @@ bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image
 		}
 	}
 
+	return rgb;
+}
+
+bool cover_blur_fill(const cover_image_t *src, int out_w, int out_h, cover_image_t *out) {
+	if (!out) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	uint8_t *rgb = unpack_rgb(src);
+	if (!rgb)
+		return false;
+	int w = (int)src->dsc.header.w;
+	int h = (int)src->dsc.header.h;
 	if (out_w < 2 || out_h < 2) {
 		free(rgb);
 		return false;
@@ -1230,13 +1239,16 @@ static bool build_images_safely(const uint8_t *data, size_t size, const image_re
 // ---------------------------------------------------------------------------
 
 typedef enum {
+	COVER_BUILD_REUSED,
 	COVER_BUILD_OK,		// an image was produced
 	COVER_BUILD_NONE,	// no source carried a picture
 	COVER_BUILD_FAILED, // a picture was found, none of them would decode
 } cover_build_t;
 
+static uint64_t bytes_id(const uint8_t *data, size_t size);
+
 static cover_build_t build_from_sources(const char *path, bool is_dir, const image_request_t *reqs, int n,
-										cover_image_t *outs) {
+										cover_image_t *outs, cover_identity_t *identity) {
 	bool had_bytes = false;
 
 	// Noted for the crash handler and cleared on the way out, so a log that
@@ -1259,10 +1271,20 @@ static cover_build_t build_from_sources(const char *path, bool is_dir, const ima
 			continue;
 		}
 
+		// Compare the bytes already in hand. Only remember a candidate that
+		// actually decoded, so broken embedded art cannot mask a folder cover.
+		uint64_t id = identity && art.size ? bytes_id(art.data, art.size) : 0;
+		if (id && id == identity->source) {
+			albumart_free(&art);
+			crumb_set_artwork(NULL);
+			return COVER_BUILD_REUSED;
+		}
 		had_bytes = true;
 		bool ok = build_images_safely(art.data, art.size, reqs, n, outs);
 		albumart_free(&art);
 		if (ok) {
+			if (identity)
+				identity->source = id;
 			crumb_set_artwork(NULL);
 			return COVER_BUILD_OK;
 		}
@@ -1287,14 +1309,14 @@ bool cover_load_for_file(const char *filepath, int box_w, int box_h, cover_fit_t
 	memset(out, 0, sizeof(*out));
 
 	image_request_t req = {.w = box_w, .h = box_h, .fit = fit, .backdrop = false};
-	return build_from_sources(filepath, false, &req, 1, out) == COVER_BUILD_OK;
+	return build_from_sources(filepath, false, &req, 1, out, NULL) == COVER_BUILD_OK;
 }
 
 bool cover_load_for_dir(const char *dirpath, int box_w, int box_h, cover_fit_t fit, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
 
 	image_request_t req = {.w = box_w, .h = box_h, .fit = fit, .backdrop = false};
-	return build_from_sources(dirpath, true, &req, 1, out) == COVER_BUILD_OK;
+	return build_from_sources(dirpath, true, &req, 1, out, NULL) == COVER_BUILD_OK;
 }
 
 // A picture that is simply a file, with no track and no folder behind it.
@@ -1479,55 +1501,41 @@ static uint64_t bytes_id(const uint8_t *data, size_t size) {
 	return h ? h : 1;
 }
 
-uint64_t cover_source_id(const char *filepath) {
-	if (!filepath || !filepath[0]) {
-		return 0;
-	}
-	// The first source that has bytes, which is the one the decode will start
-	// from. It may yet fail to decode and send the build on to the next
-	// candidate -- but that outcome follows from these same bytes, so two
-	// tracks that agree here agree about the picture that ends up on screen.
-	for (int i = 0; i < ALBUMART_CANDIDATES; i++) {
-		albumart_t art;
-		if (!albumart_load_candidate(filepath, i, &art)) {
-			continue;
-		}
-		uint64_t id = art.size ? bytes_id(art.data, art.size) : 0;
-		albumart_free(&art);
-		if (id) {
-			return id;
-		}
-	}
-	return 0;
-}
-
-// Stored under the same key the scan's artwork pass writes (defined with the
-// cache below).
-static void thumb_store_player(const char *path, int size, const cover_image_t *img);
+static bool player_cache_key(const char *path, int w, int h, char key[32], uint64_t *value);
+static bool thumb_db_load(const char *key, cover_image_t *out, bool *has_image);
+static void thumb_db_store(const char *key, const cover_image_t *img, bool has_image);
 
 bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, cover_image_t *cover_out,
-							  int backdrop_w, int backdrop_h, cover_image_t *backdrop_out) {
+							  int backdrop_w, int backdrop_h, cover_image_t *backdrop_out, cover_identity_t *identity) {
 	if (cover_out)
 		memset(cover_out, 0, sizeof(*cover_out));
 	if (backdrop_out)
 		memset(backdrop_out, 0, sizeof(*backdrop_out));
 
-	// A square sleeve is one of the entries the scan pass rendered: same file,
-	// same size, same crop. Reading it costs one small blob, and the backdrop can
-	// be made from the picture itself, so a track change needs no decoder at all.
-	//
-	// Skipped when the backdrop is a band (it is cut from the foot of the source
-	// and tinted, which cover_blur_fill() does not do) and when the backdrop is
-	// meant to be a flipped reflection (make_backdrop() flips it, the blur copy
-	// does not).
-	bool square = cover_out && cover_w > 0 && cover_w == cover_h;
-	bool plain_backdrop = !backdrop_out || (backdrop_upright && !backdrop_from_bottom);
-	if (square && plain_backdrop) {
-		cover_image_t cached;
-		if (cover_thumb_cached_fit(filepath, cover_w, true, &cached)) {
+	// Scan entries supply square sleeves. Keep portrait sleeves under a
+	// separate key and rebuild the reflected or frosted background from
+	// the displayed crop, using the same treatment as a fresh decode.
+	char key[32];
+	uint64_t cache_key = 0;
+	bool cacheable = cover_out && cover_w > 0 && cover_h > 0 &&
+					 player_cache_key(filepath, cover_w, cover_h, key, &cache_key);
+	if (cacheable) {
+		if (cache_key && cache_key == identity->cache_key)
+			return true;
+		cover_image_t cached = {0};
+		bool has_image = false;
+		if (thumb_db_load(key, &cached, &has_image) && has_image &&
+			(cached.dsc.header.w != cover_w || cached.dsc.header.h != cover_h))
+			cover_free(&cached);
+		if (cached.pixels) {
+			*identity = (cover_identity_t){.cache_key = cache_key};
 			*cover_out = cached;
 			if (backdrop_out) {
-				cover_blur_fill(&cached, backdrop_w, backdrop_h, backdrop_out);
+				raw_image_t raw = {.w = cover_w, .h = cover_h, .pixels = unpack_rgb(&cached)};
+				if (raw.pixels) {
+					make_backdrop(&raw, backdrop_w, backdrop_h, backdrop_from_bottom, cover_w, cover_h, backdrop_out);
+					raw_free(&raw);
+				}
 			}
 			return true;
 		}
@@ -1537,7 +1545,7 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 		// at another size gets wrong.
 		fprintf(stderr, "cover: sleeve %dpx not in the cache, decoding\n", cover_w);
 	} else if (cover_out) {
-		fprintf(stderr, "cover: sleeve %dx%d is not square, so it is decoded every time\n", cover_w, cover_h);
+		fprintf(stderr, "cover: sleeve %dx%d requires source artwork\n", cover_w, cover_h);
 	}
 
 	// One decode feeds both images: the expensive part is the JPEG, not the
@@ -1563,14 +1571,17 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 									  .over_h = backdrop_from_bottom && cover_out ? cover_h : 0};
 	}
 
-	cover_build_t built = build_from_sources(filepath, false, reqs, n, results);
+	cover_build_t built = build_from_sources(filepath, false, reqs, n, results, identity);
+	if (built == COVER_BUILD_REUSED)
+		return true;
+	identity->cache_key = cache_key;
 	bool ok = (built == COVER_BUILD_OK);
 
 	// A sleeve decoded here is the same picture the scan pass would have written,
 	// so keep it: the next track of this album costs a read, and a scan that has
 	// already run and skipped this one is filled in.
-	if (ok && square && cover_index >= 0 && results[cover_index].pixels) {
-		thumb_store_player(filepath, cover_w, &results[cover_index]);
+	if (ok && cacheable && cover_index >= 0 && results[cover_index].pixels) {
+		thumb_db_store(key, &results[cover_index], true);
 	}
 
 	// A missing backdrop is survivable; the controls just stay plain.
@@ -2238,7 +2249,7 @@ static cover_build_t thumb_load_uncached(const char *path, bool is_dir, int size
 					   .h = size,
 					   .fit = fit_cover ? COVER_FIT_COVER : COVER_FIT_CONTAIN,
 					   .backdrop = false};
-	return build_from_sources(path, is_dir, &req, 1, out);
+	return build_from_sources(path, is_dir, &req, 1, out, NULL);
 }
 
 // The path a thumbnail is keyed and decoded from. A track resolves to the first
@@ -2361,18 +2372,19 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 	return cover_thumb_load_fit(path, is_dir, size, false, out);
 }
 
-// Stores the player's sleeve under the key cover_thumb_cached_fit() will look
-// for later: the album's own file, the sleeve's size, and the crop-to-fill fit.
-static void thumb_store_player(const char *path, int size, const cover_image_t *img) {
+// Resolve and stat once per request, using the same key for lookup and fill.
+static bool player_cache_key(const char *path, int w, int h, char key[32], uint64_t *value) {
 	char source[1024];
 	const char *from = thumb_source_path(path, false, source, sizeof(source));
-
-	char key[32];
-	if (!thumb_key(key, sizeof(key), NULL, from, size, false, true)) {
-		return; // too large to keep, or the path is not one we can key
-	}
-
-	thumb_db_store(key, img, true);
+	if (w == h)
+		return thumb_key(key, 32, value, from, w, false, true);
+	// Bound portrait entries to the V1 panel. Negative box numbers are
+	// reserved for rectangles and never overlap square or metadata keys.
+	if (w < 1 || h < 1 || w > 240 || h > 320)
+		return false;
+	*value = thumb_hash(from, -(w * 1024 + h), false, true);
+	snprintf(key, 32, "%016llx", (unsigned long long)*value);
+	return true;
 }
 
 // ---------------------------------------------------------------------------
