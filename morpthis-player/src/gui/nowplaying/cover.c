@@ -1353,7 +1353,8 @@ static cover_build_t build_from_sources(const char *path, bool is_dir, const ima
 	// directory lookup entirely after a successful first pass.
 	off_t start = 0;
 	size_t length = 0;
-	bool folder_first = !is_dir && !library_art_range(path, &start, &length, false);
+	bool indexed = !is_dir && library_art_range(path, &start, &length, false);
+	bool folder_first = !is_dir && (!indexed || decode_budget_relaxed);
 	for (int attempt = 0; attempt < ALBUMART_CANDIDATES; attempt++) {
 		int i = folder_first ? 1 - attempt : attempt;
 		art_input_t input = {0};
@@ -1628,7 +1629,26 @@ static uint64_t bytes_id(const uint8_t *data, size_t size) {
 	return h ? h : 1;
 }
 
-// The scan already has size and mtime. Only unindexed paths need a stat.
+// A folder image can appear, disappear or be replaced without touching
+// the audio file. Refresh its identity on scan and for unindexed tracks.
+// The album index keeps the resulting key off the scrolling I/O path.
+static uint64_t sidecar_stamp(const char *track) {
+	if (has_extension(track, ".jpg") || has_extension(track, ".jpeg") || has_extension(track, ".png"))
+		return 0;
+	char path[1300];
+	struct stat st;
+	if (!albumart_sidecar_path(track, path, sizeof(path)) || stat(path, &st))
+		return 0;
+	uint64_t stamp = artcache_key(path, st.st_size, st.st_mtime, 1, 1, false);
+	return stamp ^ (uint64_t)st.st_mtim.tv_nsec;
+}
+
+static uint64_t source_key(const char *path, int64_t bytes, int64_t mtime, int w, int h,
+						   bool thumb, uint64_t sidecar) {
+	uint64_t key = artcache_key(path, bytes, mtime, w, h, thumb);
+	return key ? key ^ sidecar : 0;
+}
+
 static uint64_t artwork_key(const char *path, int w, int h, bool thumb, char source[1024]) {
 	uint64_t mapped = artcache_album(path, w, h, thumb);
 	if (mapped) {
@@ -1643,8 +1663,12 @@ static uint64_t artwork_key(const char *path, int w, int h, bool thumb, char sou
 			return 0;
 		bytes = st.st_size;
 		mtime = st.st_mtime;
+	} else {
+		mapped = artcache_album(source, w, h, thumb);
+		if (mapped)
+			return mapped;
 	}
-	return artcache_key(source, bytes, mtime, w, h, thumb);
+	return source_key(source, bytes, mtime, w, h, thumb, sidecar_stamp(source));
 }
 
 // Four Bayer phases per row. Repeat the precomputed row pattern across
@@ -1702,15 +1726,14 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 		art_result_t hit = artcache_load(cache_key, cover_w, cover_h, false, &cached);
 		if (hit == ART_EMPTY)
 			return false;
-		if (hit == ART_MISS) {
-			// Migrate existing SQLite sleeves on first use.
+		if (hit == ART_MISS && !cache_key) {
+			// Legacy keys omit folder images. Never import them into a
+			// fresh card cache entry after a sidecar changes.
 			bool found = false;
 			uint64_t legacy;
 			if (player_cache_key(source, cover_w, cover_h, key, &legacy) &&
 				thumb_db_load(key, &cached, &found) && found) {
-				if (cached.dsc.header.w == cover_w && cached.dsc.header.h == cover_h)
-					artcache_store(cache_key, false, &cached, NULL);
-				else
+				if (cached.dsc.header.w != cover_w || cached.dsc.header.h != cover_h)
 					cover_free(&cached);
 			}
 		}
@@ -1760,7 +1783,13 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 									  .over_h = backdrop_from_bottom && cover_out ? cover_h : 0};
 	}
 
-	cover_build_t built = build_from_sources(filepath, false, reqs, n, results, identity);
+	// Decode the same representative that supplied the cache key.
+	// A track-specific fallback must never overwrite the shared sleeve.
+	cover_build_t built = build_from_sources(source, false, reqs, n, results, identity);
+	if ((built == COVER_BUILD_NONE || built == COVER_BUILD_FAILED) && strcmp(source, filepath)) {
+		cache_key = 0;
+		built = build_from_sources(filepath, false, reqs, n, results, identity);
+	}
 	if (built == COVER_BUILD_REUSED)
 		return true;
 	identity->cache_key = cache_key;
@@ -2526,6 +2555,15 @@ bool cover_thumb_load_fit(const char *path, bool is_dir, int size, bool fit_cove
 			ram_put(packed, out);
 		if (hit != ART_MISS)
 			return hit == ART_HIT;
+		if (packed) {
+			// SQLite and its RAM keys do not include the folder image.
+			cover_build_t result = thumb_load_uncached(from, false, size, false, out);
+			if (result == COVER_BUILD_OK || result == COVER_BUILD_NONE)
+				artcache_store(packed, true, result == COVER_BUILD_OK ? out : NULL, NULL);
+			if (result == COVER_BUILD_OK)
+				ram_put(packed, out);
+			return result == COVER_BUILD_OK;
+		}
 	} else {
 		from = thumb_source_path(path, is_dir, source, sizeof(source));
 	}
@@ -2549,8 +2587,6 @@ bool cover_thumb_load_fit(const char *path, bool is_dir, int size, bool fit_cove
 	if (cacheable) {
 		bool has_image = false;
 		if (thumb_db_load(key, out, &has_image)) {
-			if (packed)
-				artcache_store(packed, true, has_image ? out : NULL, NULL);
 			if (has_image && !fit_cover) {
 				ram_put(value, out);
 			}
@@ -2569,10 +2605,7 @@ bool cover_thumb_load_fit(const char *path, bool is_dir, int size, bool fit_cove
 	// size and mtime, so nothing would ever invalidate the entry. Storing a
 	// failure would leave that track without a cover for good.
 	if (cacheable && built != COVER_BUILD_FAILED) {
-		if (packed)
-			artcache_store(packed, true, built == COVER_BUILD_OK ? out : NULL, NULL);
-		else
-			thumb_db_store(key, out, built == COVER_BUILD_OK);
+		thumb_db_store(key, out, built == COVER_BUILD_OK);
 		if (built == COVER_BUILD_OK && !fit_cover) {
 			ram_put(value, out);
 		}
@@ -2680,6 +2713,7 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 	int sleeves = 0;
 	int offset = 0;
 	uint64_t started = now_ms();
+	bool wrote = false;
 
 	// Shown before the first decode, so the page stops naming the last file the
 	// scan read and says what is happening now.
@@ -2719,8 +2753,9 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 			int side = cover_thumb_size();
 			struct stat st;
 			if (stat(path, &st) == 0) {
-				uint64_t small = artcache_key(path, st.st_size, st.st_mtime, side, side, true);
-				uint64_t big = artcache_key(path, st.st_size, st.st_mtime, w, h, false);
+				uint64_t stamp = sidecar_stamp(path);
+				uint64_t small = source_key(path, st.st_size, st.st_mtime, side, side, true, stamp);
+				uint64_t big = source_key(path, st.st_size, st.st_mtime, w, h, false, stamp);
 				cover_image_t images[2] = {0};
 				image_request_t reqs[2] = {0};
 				uint64_t keys[2];
@@ -2730,13 +2765,7 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 					uint64_t key = j ? big : small;
 					if (!key)
 						continue;
-					cover_image_t hit = {0};
-					art_result_t state = artcache_load(key, j ? w : side, j ? h : side, !j, &hit);
-					if (state == ART_HIT) {
-						if (!j)
-							ram_put(key, &hit);
-						cover_free(&hit);
-					} else if (state == ART_MISS) {
+					if (!artcache_indexed(key, !j, path, j ? w : side, j ? h : side)) {
 						keys[n] = key;
 						thumbs[n] = !j;
 						reqs[n++] = (image_request_t){.w = j ? w : side, .h = j ? h : side,
@@ -2754,6 +2783,7 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 					cover_build_t result = build_from_sources(path, false, reqs, n, images, NULL);
 					for (int j = 0; j < n; ++j) {
 						if (images[j].pixels) {
+							wrote = true;
 							artcache_store(keys[j], thumbs[j], &images[j], path);
 							if (thumbs[j]) {
 								ram_put(keys[j], &images[j]);
@@ -2762,7 +2792,10 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 								sleeves++;
 							}
 						} else if (result == COVER_BUILD_NONE) {
+							wrote = true;
 							artcache_store(keys[j], thumbs[j], NULL, path);
+							if (!thumbs[j])
+								artcache_indexed(keys[j], false, path, w, h);
 						}
 						cover_free(&images[j]);
 					}
@@ -2780,7 +2813,9 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 			}
 
 			if (done % PRECACHE_COMMIT_EVERY == 0) {
-				artcache_batch_flush();
+				if (wrote)
+					artcache_batch_flush();
+				wrote = false;
 				thumb_db_batch(false);
 				thumb_db_batch(true);
 			}
@@ -2790,7 +2825,7 @@ int cover_precache_albums(bool (*stop)(void), void (*progress)(int done, int tot
 	}
 
 	thumb_db_batch(false);
-	if (done % PRECACHE_COMMIT_EVERY)
+	if (wrote)
 		artcache_batch_flush();
 
 	free(batch.paths);

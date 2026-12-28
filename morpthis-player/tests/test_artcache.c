@@ -33,6 +33,12 @@ int main(void) {
 	artcache_open(dir);
 	assert(artcache_album(path, 36, 36, true) == first);
 	assert(artcache_load(123, 36, 36, true, &out) == ART_EMPTY);
+	assert(!artcache_indexed(321, true, path, 36, 36));
+	assert(artcache_indexed(123, true, path, 36, 36));
+	assert(artcache_album(path, 36, 36, true) == 123);
+	assert(artcache_indexed(first, true, path, 36, 36));
+	artcache_open(dir);
+	assert(artcache_album(path, 36, 36, true) == first);
 	artcache_preload();
 	assert(!rename(".local/covers.thm", ".local/saved"));
 	for (unsigned i = 0; i < 70; ++i) {

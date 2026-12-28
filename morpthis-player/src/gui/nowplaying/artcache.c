@@ -254,6 +254,39 @@ static int lookup(int bank, uint64_t key) {
 	return -1;
 }
 
+bool artcache_indexed(uint64_t key, bool thumb, const char *path, int w, int h) {
+	if (!key)
+		return false;
+	uint64_t alias = artcache_key(path, 0, 0, w, h, thumb);
+	pthread_mutex_lock(&lock);
+	int i = lookup(thumb, key);
+	if (i >= 0 && alias) {
+		record_t *r = &table[thumb][i];
+		// Returning to a previous picture (or no picture) must also
+		// supersede any newer mapping for this album.
+		bool bind = r->album != alias;
+		for (int x = albums[thumb][alias % LIMIT]; x && !bind; x = next_album[thumb][x - 1]) {
+			record_t *other = &table[thumb][x - 1];
+			bind = other->album == alias && other->stamp > r->stamp;
+		}
+		if (bind) {
+			unlink_slot(thumb, i);
+			r->album = alias;
+			r->stamp = ++serial;
+			r->check = checksum(r, offsetof(record_t, check));
+			link_slot(thumb, i);
+			int fd = cache_fd("covers.idx", O_WRONLY);
+			if (fd >= 0) {
+				ssize_t written = pwrite(fd, r, sizeof(*r), (thumb * LIMIT + i) * sizeof(*r));
+				(void)written;
+				close(fd);
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return i >= 0;
+}
+
 static void filename(char path[640], uint64_t key) {
 	snprintf(path, 640, "%s/covers/%02x/%016llx.cov", base, (unsigned)(key >> 56), (unsigned long long)key);
 }

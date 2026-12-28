@@ -1,0 +1,209 @@
+// Host-only stress driver. tools/stress_player.py owns the disposable card.
+#include "src/gui/library/medialist.h"
+#include "src/gui/nowplaying/artcache.h"
+#include "src/system/library/library.h"
+#include <sys/resource.h>
+
+int medialist_stress_scroll(int row, void (*inspect)(const char *, const lv_image_dsc_t *));
+
+static enum { ST_SCAN, ST_SCROLL, ST_SKIP, ST_IDLE } stress_phase;
+static int stress_fd, stress_albums, stress_tracks, stress_cycles, stress_cycle, stress_errors;
+static int stress_step_no, stress_rows, stress_covers, stress_scan;
+static uint32_t stress_due, stress_start, stress_art, stress_serial;
+static bool stress_checked;
+static const char *stress_card;
+static char stress_path[1024];
+
+static bool stress_begin(int fd, char **args, const char *card) {
+	stress_card = card;
+	stress_fd = fd;
+	stress_albums = atoi(args[2]);
+	stress_tracks = atoi(args[3]);
+	stress_cycles = atoi(args[4]);
+	if (!card || strncmp(card, "/tmp/", 5) || stress_albums < 32 || stress_tracks < 1 ||
+		!getenv("MORPTHIS_STRESS_CARD") || strcmp(card, getenv("MORPTHIS_STRESS_CARD")))
+		return false;
+	stress_start = lv_tick_get();
+	return library_scan_start(card);
+}
+
+static void stress_check(const char *path, const lv_image_dsc_t *image) {
+	int album = -1;
+	const char *p = strstr(path, "/Album");
+	if (p)
+		sscanf(p, "/Album%d/", &album);
+	int got = -1;
+	if (image && image->data) {
+		int sum[3] = {0};
+		for (int y = 0; y < 8; ++y)
+			for (int x = 0; x < 8; ++x) {
+				uint16_t c = ((const uint16_t *)(image->data + y * image->header.stride))[x];
+				sum[0] += (c >> 11) * 255 / 31;
+				sum[1] += ((c >> 5) & 63) * 255 / 63;
+				sum[2] += (c & 31) * 255 / 31;
+			}
+		got = ((sum[0] / 1024) << 8) | ((sum[1] / 1024) << 4) | (sum[2] / 1024);
+	}
+	if (album < 0 || got != (album % 41 ? album : -1)) {
+		if (++stress_errors <= 6)
+			dprintf(stress_fd, "STRESS mismatch phase=%d file=%s got=%d\n", stress_phase, path, got);
+	}
+	if (stress_phase == ST_SCROLL)
+		stress_rows++;
+	else
+		stress_covers++;
+}
+
+static uint32_t stress_hist[2][1001], stress_max[2];
+static unsigned stress_gaps, stress_frames, stress_gap_max;
+static uint32_t stress_last;
+
+static void stress_flush(lv_event_t *event) {
+	(void)event;
+	if (stress_phase != ST_SCROLL || !stress_step_no || stress_step_no >= 180)
+		return;
+	uint32_t now = lv_tick_get();
+	if (stress_last) {
+		uint32_t gap = now - stress_last;
+		stress_frames++;
+		stress_gaps += gap > 33;
+		if (gap > stress_gap_max)
+			stress_gap_max = gap;
+	}
+	stress_last = now;
+}
+
+static void stress_report(void) {
+	for (int i = 0; i < 2; ++i) {
+		unsigned total = 0, slow = 0;
+		for (int j = 0; j <= 1000; ++j) {
+			total += stress_hist[i][j];
+			if (j > 16)
+				slow += stress_hist[i][j];
+		}
+		int p99 = 0;
+		unsigned n = stress_hist[i][0];
+		while (n * 100 < total * 99)
+			n += stress_hist[i][++p99];
+		dprintf(stress_fd, "STRESS %s passes=%u p99=%dms max=%ums over16=%u\n",
+				i ? "skip" : "scroll", total, p99, stress_max[i], slow);
+	}
+	dprintf(stress_fd, "STRESS scroll refreshes=%u gaps_over33=%u max_gap=%ums\n",
+			stress_frames, stress_gaps, stress_gap_max);
+	if (!stress_rows || stress_covers < stress_cycles * 12 || !stress_frames)
+		stress_errors++;
+	dprintf(stress_fd, "STRESS %s row_checks=%d player_checks=%d errors=%d\n",
+			stress_errors ? "FAIL" : "PASS", stress_rows, stress_covers, stress_errors);
+}
+
+static bool stress_step(uint32_t now) {
+	if (stress_phase == ST_SCAN) {
+		if (!stress_art && library_scan_artwork_state(NULL, NULL))
+			stress_art = now;
+		if (library_scan_running())
+			return false;
+		int count = library_track_count();
+		dprintf(stress_fd, "STRESS full_scan=%d tracks=%d total=%ums before_art=%ums\n",
+				stress_scan + 1, count, now - stress_start, stress_art ? stress_art - stress_start : 0);
+		if (count != stress_albums * stress_tracks) {
+			stress_errors++;
+			return true;
+		}
+		if (!stress_scan++) {
+			stress_start = now;
+			stress_art = 0;
+			if (!library_scan_start(stress_card)) {
+				stress_errors++;
+				return true;
+			}
+			return false;
+		}
+		lv_display_add_event_cb(lv_display_get_default(), stress_flush, LV_EVENT_REFR_READY, NULL);
+		medialist_open("Albums", LIBRARY_LIST_ALBUMS, LIBRARY_FILTER_NONE, NULL);
+		stress_phase = ST_SCROLL;
+		stress_due = now + 350;
+	}
+	if ((int32_t)(now - stress_due) < 0)
+		return false;
+	power_notify_activity();
+	if (stress_phase == ST_SCROLL) {
+		if (stress_step_no < 180) {
+			int pos = stress_step_no < 90 ? stress_step_no : 179 - stress_step_no;
+			int row = pos * (stress_albums - 10) / 90;
+			if (medialist_stress_scroll(row, NULL) != stress_albums) {
+				stress_errors++;
+				return true;
+			}
+			stress_due = now + (++stress_step_no == 180 ? 200 : 16);
+		} else {
+			stress_phase = ST_SKIP;
+			stress_serial = player_cover_serial();
+			stress_step_no = 0;
+			stress_last = 0;
+			player_sheet_open();
+		}
+	} else if (stress_phase == ST_SKIP) {
+		if (stress_step_no && stress_step_no % 12 == 0) {
+			if (player_artwork_pending())
+				return false;
+			if (!stress_checked)
+				stress_check(stress_path, player_cover_image());
+		}
+		if (stress_step_no == 144) {
+			player_sheet_close();
+			stress_phase = ST_IDLE;
+			stress_due = now + 750;
+		} else {
+			int id = (stress_step_no * 137 + 1) % stress_albums;
+			if (stress_step_no == 23)
+				id = 0;
+			snprintf(stress_path, sizeof(stress_path), "%s/Album%04d/%d.wav", stress_card, id,
+					 stress_step_no % stress_tracks);
+			stress_checked = false;
+			player_restore_track(stress_path, 0);
+			stress_due = now + (++stress_step_no % 12 ? 5 : 65);
+		}
+	} else if (stress_phase == ST_IDLE) {
+		size_t heap = 0, mapped = 0;
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+		struct mallinfo2 mi = mallinfo2();
+		heap = mi.uordblks;
+		mapped = mi.hblkhd;
+#endif
+#endif
+		struct rusage ru;
+		getrusage(RUSAGE_SELF, &ru);
+		dprintf(stress_fd, "STRESS cycle=%d heap=%zu mmap=%zu peakRSS=%ldKiB checks=%d/%d\n",
+				++stress_cycle, heap, mapped, ru.ru_maxrss, stress_rows, stress_covers);
+		if (stress_cycle >= stress_cycles) {
+			stress_report();
+			return true;
+		}
+		stress_phase = ST_SCROLL;
+		stress_step_no = 0;
+		stress_due = now + 100;
+	}
+	return false;
+}
+
+static void stress_observe(uint32_t begin, uint32_t *wait) {
+	if (stress_phase == ST_SCROLL || stress_phase == ST_SKIP) {
+		int i = stress_phase == ST_SKIP;
+		uint32_t ms = lv_tick_elaps(begin);
+		stress_hist[i][ms < 1000 ? ms : 1000]++;
+		if (ms > stress_max[i])
+			stress_max[i] = ms;
+		if (!i)
+			medialist_stress_scroll(-1, stress_check);
+		else if (stress_step_no && !player_artwork_pending() && stress_serial != player_cover_serial()) {
+			stress_serial = player_cover_serial();
+			stress_checked = true;
+			stress_check(stress_path, player_cover_image());
+		}
+	}
+	uint32_t now = lv_tick_get();
+	uint32_t limit = stress_phase == ST_SCAN ? 10 : (int32_t)(stress_due - now) > 0 ? stress_due - now : 1;
+	if (*wait > limit)
+		*wait = limit;
+}

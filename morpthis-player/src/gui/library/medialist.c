@@ -96,9 +96,9 @@ lv_obj_t *medialist_albums_screen;
 // How often finished artwork is collected while any is pending. The timer is
 // paused whenever nothing is outstanding, so this only sets how quickly a
 // screen fills: with the thumbnails coming out of RAM the work is over in
-// microseconds, and a slower poll would be the visible latency. 40 ms is about
-// two frames, which is what makes a cached screen look instant.
-#define THUMB_POLL_MS 40
+// microseconds. Collect within a display interval so fast scrolling
+// does not recycle a row before it gets its finished thumbnail.
+#define THUMB_POLL_MS 12
 
 // ---------------------------------------------------------------------------
 // The A-Z strip
@@ -4184,3 +4184,23 @@ void medialist_sort_prefs(unsigned *desc_mask, unsigned *added_mask, bool *artis
 		*favourites_reversed = fav_reversed;
 	}
 }
+
+#ifdef HOST_BUILD
+// Drive the real virtualized album panel and inspect the bound image sources.
+int medialist_stress_scroll(int row, void (*inspect)(const char *, const lv_image_dsc_t *)) {
+	panel_t *p = &panel_names;
+	if (row >= 0)
+		lv_obj_scroll_to_y(p->list, row * ROW_PITCH, LV_ANIM_OFF);
+	if (inspect) {
+		for (int i = 0; i < ROW_POOL; ++i) {
+			row_t *r = &p->rows[i];
+			if (r->index < 0 || r->index >= p->count || !r->thumb_settled || lv_obj_is_hidden(r->button))
+				continue;
+			const char *path = NULL;
+			if (row_at(p, r->index, NULL, &path) && path)
+				inspect(path, r->has_thumb ? lv_image_get_src(r->icon) : NULL);
+		}
+	}
+	return p->count;
+}
+#endif

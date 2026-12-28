@@ -3025,6 +3025,10 @@ static void limit_realtime_share(void) {
 }
 #endif
 
+#ifdef HOST_BUILD
+#include "ui_stress.inc"
+#endif
+
 int main(int argc, char **argv) {
 	// Nothing arrives on the command line: the launcher starts the player and
 	// everything it needs it reads from files.
@@ -3046,8 +3050,9 @@ int main(int argc, char **argv) {
 
 #ifdef HOST_BUILD
 	// Keep benchmark output separate from the firmware's redirected logs.
+	bool stress = argc == 5 && !strcmp(argv[1], "--stress-ui");
 	bool demo = argc > 2 && strcmp(argv[1], "--cover-demo") == 0;
-	int report = demo ? dup(STDOUT_FILENO) : -1;
+	int report = (demo || stress) ? dup(STDOUT_FILENO) : -1;
 	int track = 2;
 	uint32_t started = 0, settled = 0, prior_serial = 0;
 	bool waiting = false;
@@ -3318,7 +3323,7 @@ int main(int argc, char **argv) {
 		// the device mount, which would share /tmp/.local across runs.
 		if (!storage_sd_writable()
 #ifdef HOST_BUILD
-			&& !demo
+			&& !demo && !stress
 #endif
 		) {
 			db_root = "/tmp";
@@ -3572,11 +3577,18 @@ int main(int argc, char **argv) {
 	// one in the same pass, or first thing in the next. So the pass that carries
 	// the change is timed, and the pass after it, and the sum is reported once:
 	// one line per track, and none when nothing moves.
+#ifdef HOST_BUILD
+	if (stress && !stress_begin(report, argv, gui_cfg.sd_root_path))
+		return 2;
+#endif
 	uint32_t shown_serial = player_cover_serial();
 	uint32_t swap_ms = 0;
 	bool swap_pending = false;
 	while (running) {
 #ifdef HOST_BUILD
+		uint32_t stress_tick = lv_tick_get();
+		if (stress && stress_step(stress_tick))
+			return stress_errors ? 1 : 0;
 		// Exercise the same paused restore, sheet and worker used on the device.
 		if (demo && !waiting && (!settled || lv_tick_elaps(settled) >= 750)) {
 			if (track == argc)
@@ -3593,6 +3605,8 @@ int main(int argc, char **argv) {
 		uint32_t pass_started = custom_tick_get();
 		uint32_t time_till_next = lv_timer_handler();
 #ifdef HOST_BUILD
+		if (stress)
+			stress_observe(stress_tick, &time_till_next);
 		if (waiting && !player_artwork_pending()) {
 			dprintf(report, "%u ms to artwork ready (%s) %s\n", lv_tick_elaps(started),
 					!player_cover_image() ? "placeholder" : player_cover_serial() == prior_serial ? "reused" : "cover",

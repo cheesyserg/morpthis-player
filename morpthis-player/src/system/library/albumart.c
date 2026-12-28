@@ -911,7 +911,7 @@ bool albumart_load_for_file(const char *filepath, albumart_t *out) {
 	return false;
 }
 
-static bool sidecar_path(const char *filepath, char *out, size_t size) {
+bool albumart_sidecar_path(const char *filepath, char *out, size_t size) {
 	// A cover image file sitting next to the track.
 	char dirpath[1024];
 	strncpy(dirpath, filepath, sizeof(dirpath) - 1);
@@ -975,7 +975,7 @@ bool albumart_load_candidate(const char *filepath, int index, albumart_t *out) {
 	}
 
 	char cover_path[1300];
-	return sidecar_path(filepath, cover_path, sizeof(cover_path)) && read_whole_file(cover_path, out);
+	return albumart_sidecar_path(filepath, cover_path, sizeof(cover_path)) && read_whole_file(cover_path, out);
 }
 
 
@@ -1065,7 +1065,7 @@ bool albumart_open_range(const char *path, int candidate, art_input_t *in, off_t
 	char folder[1300];
 	bool direct = has_extension(path, ".jpg") || has_extension(path, ".jpeg") || has_extension(path, ".png");
 	if (candidate == 1) {
-		if (direct || !sidecar_path(path, folder, sizeof(folder)))
+		if (direct || !albumart_sidecar_path(path, folder, sizeof(folder)))
 			return false;
 		path = folder;
 		direct = true;

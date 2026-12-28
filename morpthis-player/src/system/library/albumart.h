@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "src/system/image/art_input.h"
 
+bool albumart_sidecar_path(const char *filepath, char *out, size_t size);
 bool albumart_open_range(const char *path, int candidate, art_input_t *in, off_t offset, size_t length);
 
 // A cover image exactly as it is stored on disk / inside the tag: still
