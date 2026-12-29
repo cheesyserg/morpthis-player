@@ -13,7 +13,7 @@ from cover_demo import chunk
 from test_cover_cache import frame
 
 
-def generate(card, albums, tracks):
+def generate(card, albums, tracks, burst=False):
     for i in range(albums):
         name = f"Album{i:04d}"
         folder = card / name
@@ -34,7 +34,7 @@ def generate(card, albums, tracks):
             tag = b"ID3\x03\0\0" + bytes((len(frames) >> k) & 127 for k in (21, 14, 7, 0)) + frames
             with wave.open(str(path), "wb") as wav:
                 wav.setparams((1, 2, 8000, 0, "NONE", "NONE"))
-                wav.writeframes(bytes(1600))
+                wav.writeframes(bytes(32000 if burst and i <= 16 else 1600))
             body = path.read_bytes()[8:] + b"id3 " + struct.pack("<I", len(tag)) + tag + bytes(len(tag) % 2)
             path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
 
@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--cycles", type=int, default=4)
     parser.add_argument("--layout", type=int, choices=range(5), default=0)
     parser.add_argument("--batch", type=int, choices=(50, 100, 200), default=200)
+    parser.add_argument("--burst", action="store_true", help="Skip every 65 ms without waiting for artwork")
     parser.add_argument("--buttons", action="store_true", help="Measure real player Next and Previous actions")
     parser.add_argument("--overlap", action="store_true", help="Scroll while the first artwork pass runs")
     parser.add_argument("--binary", default="./morpthis_player_host")
@@ -57,10 +58,12 @@ def main():
         card = Path(tmp)
         config = card / "settings.ini"
         config.write_text(f"[ui]\nlanguage=en\n[screen]\nplayer_layout_alt={args.layout}\n[power]\nscreen_off_seconds=60\n")
-        generate(card, args.albums, args.tracks)
+        generate(card, args.albums, args.tracks, args.burst)
         env = dict(os.environ, MORPTHIS_CONFIG=str(config), MORPTHIS_SD_ROOT=tmp,
                    MORPTHIS_STRESS_CARD=tmp, MORPTHIS_SCAN_BATCH=str(args.batch), MORPTHIS_PANEL="240x320", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software")
-        if args.buttons:
+        if args.burst:
+            env["MORPTHIS_BURST"] = "1"
+        if args.buttons or args.burst:
             env["MORPTHIS_BUTTONS"] = "1"
         if args.overlap:
             env["MORPTHIS_OVERLAP"] = "1"

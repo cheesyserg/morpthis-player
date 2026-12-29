@@ -126,3 +126,20 @@ not include physical touch sampling or LCD scanout.
 These individual measurements used a 2,304-track card. The previous
 player was c12c067 with the button driver added. Actual latency varies
 with scheduling, storage and whether a cold decode is needed.
+
+## Rapid Next and Previous
+
+Run `taskset -c 0 python3 tools/stress_player.py --burst --layout 3 --albums 384 --cycles 1`.
+This sends 12 groups of 12 presses, alternating direction between groups.
+Within a group, presses are 65 ms apart without waiting for the artwork.
+At the 350 ms pause the test checks the last decoder path and settled artwork.
+It also checks that each first press bypasses the delay and that stop cancels
+a pending start. Set `MORPTHIS_SLOW_OPEN=1` to add 90 ms before each audio
+probe in the host stress driver. This simulates a slow open, not SD bandwidth.
+
+On a single host CPU with 2,304 tracks and warm artwork, 144 presses entered
+the playback worker 144 times before coalescing and 24 times after. Both
+runs displayed 144 correct covers with median 1 ms and p95 3 ms to refresh.
+These times measure software refresh, not audio onset or physical scanout.
+Repeated manual steps less than 220 ms apart allow 140 ms for a newer step
+to replace the pending audio request. Automatic advances bypass this delay.

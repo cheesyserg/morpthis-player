@@ -12,7 +12,8 @@ static int stress_stop_at, stress_fd;
 static bool stress_scan_only, stress_buttons;
 static uint32_t button_start, ready_times[1001], display_times[1001];
 static int button_pos, button_track;
-static bool await_refresh;
+static bool await_refresh, stress_burst;
+static unsigned burst_initial, burst_starts, stop_initial;
 
 static void measure_button(uint32_t *times) {
 	uint32_t elapsed = lv_tick_elaps(button_start);
@@ -55,6 +56,7 @@ static bool stress_begin(int fd, char **args, const char *card) {
 		return false;
 	}
 	stress_start = lv_tick_get();
+	stress_burst = getenv("MORPTHIS_BURST") != NULL;
 	stress_buttons = getenv("MORPTHIS_BUTTONS") != NULL;
 	stress_scan_only = getenv("MORPTHIS_SCAN_ONLY") != NULL;
 	if (stress_scan_only && getenv("MORPTHIS_STOP_AT"))
@@ -132,9 +134,14 @@ static void stress_report(void) {
 	dprintf(stress_fd, "STRESS scroll refreshes=%u gaps_over33=%u max_gap=%ums\n",
 			stress_frames, stress_gaps, stress_gap_max);
 	if (stress_buttons) {
+		if (stress_burst) {
+			dprintf(stress_fd, "STRESS decoder_starts=%u presses=%u\n", burst_starts, 144 * stress_cycles);
+			if (burst_starts > 36u * stress_cycles)
+				stress_errors++;
+		}
 		report_buttons("button_to_art", ready_times);
 		report_buttons("button_to_refresh", display_times);
-		if (stress_covers != 144 * stress_cycles)
+		if (!stress_burst && stress_covers != 144 * stress_cycles)
 			stress_errors++;
 	}
 	if (!stress_rows || stress_covers < stress_cycles * 12 || !stress_frames)
@@ -227,8 +234,18 @@ static bool stress_step(uint32_t now) {
 			stress_errors++;
 			return true;
 		}
-		if (stress_buttons && (player_artwork_pending() || await_refresh ||
-							   (stress_step_no && (!stress_checked || !player_backdrop_image()))))
+		bool boundary = stress_step_no % 12 == 0;
+		if (stress_burst && boundary) {
+			char path[512];
+			unsigned starts = audio_test_starts(path, sizeof(path));
+			if (!stress_step_no)
+				burst_initial = starts;
+			else if (strcmp(path, stress_path))
+				return false;
+		}
+		if (stress_buttons && (!stress_burst || boundary) &&
+			(player_artwork_pending() || await_refresh ||
+			 (stress_step_no && (!stress_checked || !player_backdrop_image()))))
 			return false;
 		if (stress_step_no && stress_step_no % 12 == 0) {
 			if (player_artwork_pending())
@@ -237,6 +254,20 @@ static bool stress_step(uint32_t now) {
 				stress_check(stress_path, player_cover_image());
 		}
 		if (stress_step_no == 144) {
+			if (stress_burst) {
+				char path[512];
+				burst_starts += audio_test_starts(path, sizeof(path)) - burst_initial;
+				// Cancel a queued start before its deadline. No decoder
+				// may start after stop, including on the next idle tick.
+				audio_play_skip(path);
+				audio_play_skip(path);
+				if (!audio_skip_wait_ms())
+					stress_errors++;
+				audio_stop();
+				if (audio_skip_wait_ms())
+					stress_errors++;
+				stop_initial = audio_test_starts(path, sizeof(path));
+			}
 			player_sheet_close();
 			stress_phase = ST_IDLE;
 			stress_due = now + 750;
@@ -252,8 +283,10 @@ static bool stress_step(uint32_t now) {
 				player_screen_next();
 			else
 				player_screen_prev();
+			if (stress_burst && boundary && audio_skip_wait_ms())
+				stress_errors++; // First press of a burst must be immediate.
 			stress_step_no++;
-			stress_due = now + 65;
+			stress_due = now + (stress_burst && stress_step_no % 12 == 0 ? 350 : 65);
 		} else {
 			int id = (stress_step_no * 137 + 1) % stress_albums;
 			if (stress_step_no == 23)
@@ -265,6 +298,11 @@ static bool stress_step(uint32_t now) {
 			stress_due = now + (++stress_step_no % 12 ? 5 : 65);
 		}
 	} else if (stress_phase == ST_IDLE) {
+		if (stress_burst) {
+			char path[512];
+			if (audio_test_starts(path, sizeof(path)) != stop_initial || audio_get_status() != AUDIO_STATUS_STOPPED)
+				stress_errors++;
+		}
 		size_t heap = 0, mapped = 0;
 #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #if __GLIBC_PREREQ(2, 33)

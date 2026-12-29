@@ -251,6 +251,31 @@ static bool play_request = false;
 // outside: the interface answers, the request is logged, and no track starts.
 // Read by the watchdog in main.c.
 static long play_request_ms;
+// Protected by audio_mutex. A single skip starts immediately. Only closely
+// spaced manual steps hold the decoder while the user moves through the queue.
+static bool last_manual_skip, defer_skip;
+enum { SKIP_BURST_MS = 220, SKIP_SETTLE_MS = 140 };
+static uint32_t last_skip_ms;
+
+static unsigned skip_wait_locked(void) {
+	if (!defer_skip || !play_request)
+		return 0;
+	uint32_t elapsed = (uint32_t)log_ms() - last_skip_ms;
+	return elapsed < SKIP_SETTLE_MS ? SKIP_SETTLE_MS - elapsed : 0;
+}
+
+unsigned audio_skip_wait_ms(void) {
+	pthread_mutex_lock(&audio_mutex);
+	unsigned wait = skip_wait_locked();
+	pthread_mutex_unlock(&audio_mutex);
+	return wait;
+}
+
+static void cancel_pending_play_locked(void) {
+	last_manual_skip = defer_skip = play_request = false;
+	play_request_ms = 0;
+	pthread_cond_signal(&audio_cond);
+}
 static bool write_fail_retry_used = false; // one automatic track retry per play request
 
 // What audio_quiet_ms() reads: whether a track is being started or a PCM is
@@ -2413,10 +2438,17 @@ static bool pcm_reroute(snd_pcm_t **pcm, int channels, int rate, int bits, snd_p
 // silence. One retry only, then a real stop.
 static bool retry_track_once(const char *filepath, const char *reason) {
 	pthread_mutex_lock(&audio_mutex);
-	if (write_fail_retry_used) {
+	// A newer request already owns the next iteration. Tell the caller
+	// to leave the loop without overwriting that request with STOP.
+	if (play_request) {
+		pthread_mutex_unlock(&audio_mutex);
+		return true;
+	}
+	if (write_fail_retry_used || audio_command == AUDIO_CMD_STOP) {
 		pthread_mutex_unlock(&audio_mutex);
 		return false;
 	}
+	last_manual_skip = defer_skip = false;
 	write_fail_retry_used = true;
 	strncpy(current_filepath, filepath, sizeof(current_filepath) - 1);
 	current_filepath[sizeof(current_filepath) - 1] = '\0';
@@ -3976,7 +4008,27 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	decoder_close(dec);
 }
 
+#ifdef HOST_BUILD
+static unsigned test_starts;
+static char test_path[512];
+unsigned audio_test_starts(char *path, size_t capacity) {
+	pthread_mutex_lock(&audio_mutex);
+	unsigned n = test_starts;
+	snprintf(path, capacity, "%s", test_path);
+	pthread_mutex_unlock(&audio_mutex);
+	return n;
+}
+#endif
+
 static void play_file(const char *filepath) {
+#ifdef HOST_BUILD
+	pthread_mutex_lock(&audio_mutex);
+	test_starts++;
+	snprintf(test_path, sizeof(test_path), "%s", filepath);
+	pthread_mutex_unlock(&audio_mutex);
+	if (getenv("MORPTHIS_STRESS_CARD") && getenv("MORPTHIS_SLOW_OPEN"))
+		usleep(90000);
+#endif
 	// One line in, one line out: with these, the log answers by itself
 	// whether a track that "never started" was never picked up, failed to
 	// open, or started and ended at once.
@@ -3989,6 +4041,13 @@ static void play_file(const char *filepath) {
 	crumb_set_track(filepath);
 
 	decode_format_t format = decode_detect_format(filepath);
+	// A slow file probe may have outlived the selection. Avoid routing
+	// and opening a PCM for an obsolete track.
+	pthread_mutex_lock(&audio_mutex);
+	bool obsolete = play_request || stop_thread || audio_command == AUDIO_CMD_STOP;
+	pthread_mutex_unlock(&audio_mutex);
+	if (obsolete)
+		return;
 	// The route, applied here: no PCM exists in this thread right now, so
 	// the codec switch can never stall a live stream (decompile: the stock
 	// remaps po/spdif via its engine's reinit flag, never on a live device).
@@ -4094,6 +4153,22 @@ static void *playback_thread_func(void *arg) {
 			break;
 		}
 
+		// Wait without holding the audio lock. A newer request, stop or
+		// suspend wakes us. Recheck the current deadline on every wake.
+		unsigned wait = skip_wait_locked();
+		if (wait) {
+			struct timespec until;
+			clock_gettime(CLOCK_REALTIME, &until);
+			until.tv_nsec += (long)wait * 1000000L;
+			until.tv_sec += until.tv_nsec / 1000000000L;
+			until.tv_nsec %= 1000000000L;
+			pthread_cond_timedwait(&audio_cond, &audio_mutex, &until);
+			bool cancelled = !play_request;
+			pthread_mutex_unlock(&audio_mutex);
+			if (cancelled)
+				alsa_track_unmute();
+			continue;
+		}
 		char filepath[512];
 		strncpy(filepath, current_filepath, sizeof(filepath));
 		play_request = false;
@@ -4161,7 +4236,7 @@ int audio_init(void) {
 	return 0;
 }
 
-int audio_play(const char *filepath) {
+static bool request_play(const char *filepath, bool manual) {
 	fprintf(stderr, "audio[%ld]: play requested '%s'\n", log_ms(), filepath);
 
 	// NO route write here: this runs on the UI thread while the previous
@@ -4170,10 +4245,15 @@ int audio_play(const char *filepath) {
 	// The playback thread routes at track start, the stock engine's way.
 
 	pthread_mutex_lock(&audio_mutex);
+	bool replaced_skip = play_request && last_manual_skip;
 	restart_fresh_pending = false; // an explicit play beats the armed restart
 	strncpy(current_filepath, filepath, sizeof(current_filepath) - 1);
 	play_request = true;
 	play_request_ms = log_ms();
+	uint32_t now = (uint32_t)play_request_ms;
+	defer_skip = manual && last_manual_skip && now - last_skip_ms < SKIP_BURST_MS;
+	last_manual_skip = manual;
+	last_skip_ms = now;
 	write_fail_retry_used = false;
 	audio_command = AUDIO_CMD_PLAY;
 	playback_status = AUDIO_STATUS_PLAYING;
@@ -4196,8 +4276,15 @@ int audio_play(const char *filepath) {
 	track_completed = false; // fresh playback; any prior completion is consumed
 	pthread_cond_signal(&audio_cond);
 	pthread_mutex_unlock(&audio_mutex);
+	return replaced_skip;
+}
+
+int audio_play(const char *filepath) {
+	request_play(filepath, false);
 	return 0;
 }
+
+bool audio_play_skip(const char *filepath) { return request_play(filepath, true); }
 
 // Play a file starting somewhere other than its beginning: an audiobook picked
 // up where it was left. Same shape as audio_play_paused() -- which comes up
@@ -4216,6 +4303,7 @@ int audio_play_at(const char *filepath, double start_secs) {
 	current_filepath[sizeof(current_filepath) - 1] = '\0';
 	play_request = true;
 	play_request_ms = log_ms();
+	last_manual_skip = defer_skip = false;
 	write_fail_retry_used = false;
 	audio_command = AUDIO_CMD_PLAY;
 	playback_status = AUDIO_STATUS_PLAYING;
@@ -4241,6 +4329,7 @@ int audio_play_paused(const char *filepath, double start_secs) {
 	current_filepath[sizeof(current_filepath) - 1] = '\0';
 	play_request = true;
 	play_request_ms = log_ms();
+	last_manual_skip = defer_skip = false;
 	write_fail_retry_used = false;
 	audio_command = AUDIO_CMD_PAUSE;
 	playback_status = AUDIO_STATUS_PAUSED;
@@ -4341,6 +4430,7 @@ bool audio_suspend_freeze(int timeout_ms) {
 	double total = progress_total_secs;
 
 	// STOP, exactly as the user would send it, and a wake-up for any waiter.
+	cancel_pending_play_locked();
 	audio_command = AUDIO_CMD_STOP;
 	playback_status = AUDIO_STATUS_STOPPED;
 	seek_request = false;
@@ -4388,6 +4478,7 @@ bool audio_suspend_freeze(int timeout_ms) {
 // player stopped. The queue is not touched.
 bool audio_release_all(int timeout_ms) {
 	pthread_mutex_lock(&audio_mutex);
+	cancel_pending_play_locked();
 	audio_command = AUDIO_CMD_STOP;
 	playback_status = AUDIO_STATUS_STOPPED;
 	seek_request = false;
@@ -4482,6 +4573,7 @@ void audio_resume(void) {
 void audio_stop(void) {
 	printf("stopping\n");
 	pthread_mutex_lock(&audio_mutex);
+	cancel_pending_play_locked();
 	audio_command = AUDIO_CMD_STOP;
 	playback_status = AUDIO_STATUS_STOPPED;
 	seek_request = false;

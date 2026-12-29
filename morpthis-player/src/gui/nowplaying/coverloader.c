@@ -1,5 +1,6 @@
 #include "coverloader.h"
 #include "artcache.h"
+#include "src/system/audio/audio.h"
 #include <stdatomic.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -360,7 +361,21 @@ static void *worker(void *arg) {
 			continue;
 		}
 
-		if (backdrop_source.pixels) {
+		// The visible sleeve is already delivered. Leave the snapshot in
+		// its replaceable slot while skips are arriving, so a newer request
+		// can discard it before we spend a frame blurring it.
+		unsigned wait = backdrop_source.pixels ? audio_skip_wait_ms() : 0;
+		if (wait && !retired_count && next_pending() < 0 && !frame_job.pending && !saver_job.pending) {
+			struct timespec until;
+			clock_gettime(CLOCK_REALTIME, &until);
+			until.tv_nsec += (long)wait * 1000000L;
+			until.tv_sec += until.tv_nsec / 1000000000L;
+			until.tv_nsec %= 1000000000L;
+			pthread_cond_timedwait(&wakeup, &lock, &until);
+			pthread_mutex_unlock(&lock);
+			continue;
+		}
+		if (!wait && backdrop_source.pixels) {
 			finish_player_backdrop();
 			continue;
 		}

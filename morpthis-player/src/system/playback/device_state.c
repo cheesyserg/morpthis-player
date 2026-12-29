@@ -163,6 +163,7 @@ static bool restored_uncounted;
 
 static library_play_t pending_plays[PENDING_PLAYS_MAX];
 static int pending_play_count;
+static int pending_skip_slot = -1;
 static bool queue_save_pending;
 static uint32_t bookkeeping_since; // when the oldest unwritten item was noted
 
@@ -446,6 +447,7 @@ static void queue_persist(void) {
 static void device_state_bookkeeping_flush(void) {
 	library_record_plays(pending_plays, pending_play_count);
 	pending_play_count = 0;
+	pending_skip_slot = -1;
 
 	if (pending_meta_valid) {
 		pending_meta_valid = false;
@@ -462,7 +464,10 @@ void device_state_bookkeeping_tick(void) {
 	if (!queue_save_pending && pending_play_count == 0 && !pending_meta_valid) {
 		return;
 	}
-	if ((uint32_t)(mono_ms() - bookkeeping_since) < BOOKKEEPING_DELAY_MS) {
+	uint32_t age = mono_ms() - bookkeeping_since;
+	// Keep SD writes out of a burst, but bound both age and queue size.
+	if (age < BOOKKEEPING_DELAY_MS ||
+		(age < 1500 && pending_play_count < PENDING_PLAYS_MAX && audio_skip_wait_ms())) {
 		return;
 	}
 	device_state_bookkeeping_flush();
@@ -526,7 +531,7 @@ void device_state_set_track_start_hook(void (*hook)(const char *)) { track_start
 //
 // `position` is where to start; below zero means the beginning, which is what
 // every caller but the resume below wants.
-static void load_and_play_at(const char *filepath, double position) {
+static void load_and_play_at(const char *filepath, double position, bool manual_skip) {
 	// Every route by which a track starts -- a tap, next, previous, the queue
 	// advancing on its own when one ends -- comes through here, and every line of
 	// it runs on the interface thread. Reading the tags off the card, working out
@@ -585,9 +590,20 @@ static void load_and_play_at(const char *filepath, double position) {
 	if (position > 0) {
 		audio_play_at(current_metadata_file, position);
 	} else {
-		audio_play(current_metadata_file);
+		bool skip = manual_skip && !audiobook_is_playing();
+		if (skip) {
+			// Only the most recent manual step can still be waiting in
+			// the decoder queue. Drop its uncommitted play if superseded.
+			if (audio_play_skip(current_metadata_file) && pending_skip_slot >= 0 &&
+				pending_skip_slot == pending_play_count - 1)
+				pending_play_count--;
+		} else {
+			audio_play(current_metadata_file);
+		}
 		uint32_t t = mono_ms();
+		int slot = pending_play_count;
 		record_current_track_play();
+		pending_skip_slot = skip && slot < pending_play_count ? slot : -1;
 		record_ms = mono_ms() - t;
 	}
 	restored_uncounted = false;
@@ -605,7 +621,7 @@ static void load_and_play_at(const char *filepath, double position) {
 	}
 }
 
-static void load_and_play(const char *filepath) { load_and_play_at(filepath, -1.0); }
+static void load_and_play(const char *filepath) { load_and_play_at(filepath, -1.0, false); }
 
 // The same without starting: the track comes up paused at its beginning, and
 // play starts it. The queue is left as it is.
@@ -891,7 +907,7 @@ void device_state_play_list_ordered_at(const char *const *list, int count, int s
 
 	char path[512];
 	if (playlist_current_path(path, sizeof(path))) {
-		load_and_play_at(path, position);
+		load_and_play_at(path, position, false);
 	}
 }
 
@@ -1243,7 +1259,7 @@ bool device_state_next(char *out_path, size_t out_size) {
 	if (!playlist_next(path, sizeof(path)))
 		return false;
 
-	load_and_play(path);
+	load_and_play_at(path, -1.0, true);
 
 	if (out_path && out_size > 0) {
 		strncpy(out_path, path, out_size - 1);
@@ -1269,7 +1285,7 @@ bool device_state_prev(char *out_path, size_t out_size) {
 	if (!playlist_prev(path, sizeof(path)))
 		return false;
 
-	load_and_play(path);
+	load_and_play_at(path, -1.0, true);
 
 	if (out_path && out_size > 0) {
 		strncpy(out_path, path, out_size - 1);
@@ -1314,7 +1330,7 @@ audio_status_t device_state_toggle_play_pause(void) {
 			if (interrupted_pos > 0 && strcmp(interrupted_file, current_metadata_file) == 0) {
 				resume = interrupted_pos;
 			}
-			load_and_play_at(current_metadata_file, resume);
+			load_and_play_at(current_metadata_file, resume, false);
 			return AUDIO_STATUS_PLAYING;
 		}
 		return AUDIO_STATUS_STOPPED;

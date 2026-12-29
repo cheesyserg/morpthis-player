@@ -24,9 +24,16 @@ typedef enum {
 } audio_status_t;
 
 int audio_init();
+#ifdef HOST_BUILD
+unsigned audio_test_starts(char *path, size_t capacity);
+#endif
 
 // Closes any currently playing file first.
 int audio_play(const char *filepath);
+// Manual queue steps only. A burst replaces pending decoder starts.
+// Returns true if the previous manual request never reached the decoder.
+bool audio_play_skip(const char *filepath);
+unsigned audio_skip_wait_ms(void);
 
 // Load a file PAUSED at start_secs (the boot-time track restore): nothing is
 // heard until the user presses play.

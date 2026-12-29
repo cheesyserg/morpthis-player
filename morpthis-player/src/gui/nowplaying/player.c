@@ -849,7 +849,7 @@ static void warm_timer_cb(lv_timer_t *timer) {
 		lv_timer_pause(timer);
 		return;
 	}
-	if (neighbors_queued || cover_request_outstanding || sheet_travelling ||
+	if (neighbors_queued || cover_request_outstanding || sheet_travelling || audio_skip_wait_ms() ||
 		(!sheet_open && lv_display_get_inactive_time(NULL) < 500))
 		return;
 	neighbors_queued = true;
