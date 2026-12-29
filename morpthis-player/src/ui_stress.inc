@@ -8,9 +8,33 @@
 int medialist_stress_scroll(int row, void (*inspect)(const char *, const lv_image_dsc_t *));
 
 static enum { ST_SCAN, ST_SCROLL, ST_SKIP, ST_IDLE } stress_phase;
-static int stress_stop_at;
-static bool stress_scan_only;
-static int stress_fd, stress_albums, stress_tracks, stress_cycles, stress_cycle, stress_errors;
+static int stress_stop_at, stress_fd;
+static bool stress_scan_only, stress_buttons;
+static uint32_t button_start, ready_times[1001], display_times[1001];
+static int button_pos, button_track;
+static bool await_refresh;
+
+static void measure_button(uint32_t *times) {
+	uint32_t elapsed = lv_tick_elaps(button_start);
+	times[elapsed < 1000 ? elapsed : 1000]++;
+}
+
+static void report_buttons(const char *name, uint32_t *times) {
+	unsigned count = 0, n = 0, p50 = 0, p95 = 0, max = 0;
+	for (unsigned i = 0; i <= 1000; i++)
+		count += times[i];
+	for (unsigned i = 0; i <= 1000; i++) {
+		if (times[i])
+			max = i;
+		if (n * 100 < count * 50)
+			p50 = i;
+		if (n * 100 < count * 95)
+			p95 = i;
+		n += times[i];
+	}
+	dprintf(stress_fd, "STRESS %s samples=%u p50=%ums p95=%ums max=%ums\n", name, count, p50, p95, max);
+}
+static int stress_albums, stress_tracks, stress_cycles, stress_cycle, stress_errors;
 static int stress_step_no, stress_rows, stress_covers, stress_scan;
 static uint32_t stress_due, stress_start, stress_art, stress_serial;
 static bool stress_checked;
@@ -27,6 +51,7 @@ static bool stress_begin(int fd, char **args, const char *card) {
 		!getenv("MORPTHIS_STRESS_CARD") || strcmp(card, getenv("MORPTHIS_STRESS_CARD")))
 		return false;
 	stress_start = lv_tick_get();
+	stress_buttons = getenv("MORPTHIS_BUTTONS") != NULL;
 	stress_scan_only = getenv("MORPTHIS_SCAN_ONLY") != NULL;
 	if (stress_scan_only && getenv("MORPTHIS_STOP_AT"))
 		stress_stop_at = atoi(getenv("MORPTHIS_STOP_AT"));
@@ -68,6 +93,10 @@ static uint32_t stress_last;
 
 static void stress_flush(lv_event_t *event) {
 	(void)event;
+	if (await_refresh && !player_artwork_pending() && (stress_checked || stress_serial != player_cover_serial())) {
+		measure_button(display_times);
+		await_refresh = false;
+	}
 	if (stress_phase != ST_SCROLL || !stress_step_no || stress_step_no >= 180)
 		return;
 	uint32_t now = lv_tick_get();
@@ -98,6 +127,12 @@ static void stress_report(void) {
 	}
 	dprintf(stress_fd, "STRESS scroll refreshes=%u gaps_over33=%u max_gap=%ums\n",
 			stress_frames, stress_gaps, stress_gap_max);
+	if (stress_buttons) {
+		report_buttons("button_to_art", ready_times);
+		report_buttons("button_to_refresh", display_times);
+		if (stress_covers != 144 * stress_cycles)
+			stress_errors++;
+	}
 	if (!stress_rows || stress_covers < stress_cycles * 12 || !stress_frames)
 		stress_errors++;
 	dprintf(stress_fd, "STRESS %s row_checks=%d player_checks=%d errors=%d\n",
@@ -123,7 +158,7 @@ static bool stress_step(uint32_t now) {
 			stress_errors++;
 			return true;
 		}
-		if (!overlap && ++stress_scan < 4) {
+		if (!stress_buttons && !overlap && ++stress_scan < 4) {
 			// Force a reproducible 1% retag workload even on coarse FAT clocks.
 			if (stress_scan == 2) {
 				int n = (count + 99) / 100;
@@ -169,8 +204,28 @@ static bool stress_step(uint32_t now) {
 			stress_step_no = 0;
 			stress_last = 0;
 			player_sheet_open();
+			if (stress_buttons) {
+				button_track = stress_cycle % stress_tracks;
+				char paths[16][512];
+				const char *queue[16];
+				for (int i = 0; i < 16; i++) {
+					snprintf(paths[i], sizeof(paths[i]), "%s/Album%04d/%d.wav", stress_card, i + 1, button_track);
+					queue[i] = paths[i];
+				}
+				button_pos = 0;
+				player_restore_list(queue, 16, 0, true, queue[0], 0);
+				stress_due = now + 650;
+			}
 		}
 	} else if (stress_phase == ST_SKIP) {
+		if (stress_buttons && stress_step_no && lv_tick_elaps(button_start) > 2000) {
+			dprintf(stress_fd, "STRESS timeout at button %d, expected %s\n", stress_step_no, stress_path);
+			stress_errors++;
+			return true;
+		}
+		if (stress_buttons && (player_artwork_pending() || await_refresh ||
+							   (stress_step_no && (!stress_checked || !player_backdrop_image()))))
+			return false;
 		if (stress_step_no && stress_step_no % 12 == 0) {
 			if (player_artwork_pending())
 				return false;
@@ -181,6 +236,20 @@ static bool stress_step(uint32_t now) {
 			player_sheet_close();
 			stress_phase = ST_IDLE;
 			stress_due = now + 750;
+		} else if (stress_buttons) {
+			bool next = stress_step_no % 24 < 12;
+			button_pos += next ? 1 : -1;
+			snprintf(stress_path, sizeof(stress_path), "%s/Album%04d/%d.wav", stress_card, button_pos + 1, button_track);
+			stress_serial = player_cover_serial();
+			stress_checked = false;
+			await_refresh = true;
+			button_start = lv_tick_get();
+			if (next)
+				player_screen_next();
+			else
+				player_screen_prev();
+			stress_step_no++;
+			stress_due = now + 65;
 		} else {
 			int id = (stress_step_no * 137 + 1) % stress_albums;
 			if (stress_step_no == 23)
@@ -228,6 +297,8 @@ static void stress_observe(uint32_t begin, uint32_t *wait) {
 			medialist_stress_scroll(-1, stress_check);
 		else if (stress_step_no && !player_artwork_pending() && stress_serial != player_cover_serial()) {
 			stress_serial = player_cover_serial();
+			if (stress_buttons)
+				measure_button(ready_times);
 			stress_checked = true;
 			stress_check(stress_path, player_cover_image());
 		}

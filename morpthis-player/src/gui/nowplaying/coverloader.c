@@ -75,7 +75,9 @@ static bool load_framed(const char *path, int w, int h, cover_image_t *first_out
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wakeup = PTHREAD_COND_INITIALIZER;
-static bool started, dedicated;
+static bool started, dedicated, shared;
+static cover_image_t backdrop_source;
+static bool store_sleeve;
 static pthread_cond_t player_wakeup = PTHREAD_COND_INITIALIZER;
 static char warm[2][512];
 static int warm_count;
@@ -189,10 +191,31 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 	job->running = true;
 	pthread_mutex_unlock(&lock);
 
-	cover_image_t first, second;
-	bool found = job == &player_job
-					 ? cover_load_player_images(path, fw, fh, &first, sw, sh, &second, &identity)
-					 : load(path, fw, fh, &first, sw, sh, &second);
+	cover_image_t first = {0}, second = {0}, copy = {0};
+	bool store = false;
+	bool found;
+	if (job == &player_job) {
+		found = cover_load_player_sleeve(path, fw, fh, &first, &identity, &store);
+		if (found && first.pixels) {
+			// Never lend the UI buffer to a worker. A skip may retire it
+			// while the job is reading it. Keep just one pending snapshot.
+			if (shared && (store || (sw > 0 && sh > 0))) {
+				copy = first;
+				copy.pixels = malloc(first.dsc.data_size);
+				if (copy.pixels) {
+					memcpy(copy.pixels, first.pixels, first.dsc.data_size);
+					copy.dsc.data = copy.pixels;
+				}
+			}
+			if (!copy.pixels) {
+				cover_player_backdrop(&first, sw, sh, &second);
+				if (store)
+					artcache_store(identity.cache_key, false, &first, NULL);
+			}
+		}
+	} else {
+		found = load(path, fw, fh, &first, sw, sh, &second);
+	}
 
 	pthread_mutex_lock(&lock);
 	job->running = false;
@@ -200,6 +223,7 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 
 	if (job->generation != generation) {
 		ready = NULL;
+		cover_free(&copy);
 		// Another track (or another picture) was asked for while this one
 		// decoded. Nobody wants it. Freed whatever the verdict was: the loaders
 		// fill the second image even when they report failure, so gating this on
@@ -207,6 +231,11 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 		cover_free(&first);
 		cover_free(&second);
 	} else {
+		if (copy.pixels) {
+			backdrop_source = copy;
+			store_sleeve = store;
+			pthread_cond_signal(&wakeup);
+		}
 		job->identity = identity;
 		job->done = true;
 		job->found = found;
@@ -225,6 +254,38 @@ static void run_dual_job(dual_job_t *job, dual_loader_t load) {
 		gui_post(ready, NULL);
 }
 
+// Takes the latest sleeve under lock and returns unlocked. If the GUI
+// already took the first image, the second notification carries only blur.
+static void finish_player_backdrop(void) {
+	cover_image_t source = backdrop_source, result = {0};
+	backdrop_source = (cover_image_t){0};
+	uint32_t generation = player_job.generation;
+	int w = player_job.second_w, h = player_job.second_h;
+	uint64_t key = store_sleeve ? player_job.identity.cache_key : 0;
+	pthread_mutex_unlock(&lock);
+	cover_player_backdrop(&source, w, h, &result);
+
+	void (*ready)(void *) = NULL;
+	pthread_mutex_lock(&lock);
+	if (generation == player_job.generation) {
+		if (result.pixels) {
+			player_job.second = result;
+			player_job.found = true;
+			player_job.done = true;
+			ready = player_job.ready;
+		}
+	} else {
+		cover_free(&result);
+		key = 0;
+	}
+	pthread_mutex_unlock(&lock);
+	if (ready)
+		gui_post(ready, NULL);
+	if (key)
+		artcache_store(key, false, &source, NULL);
+	cover_free(&source);
+}
+
 // A large, already-running list decode cannot hold up a station icon
 // or a track change. Retain the shared-worker path on thread exhaustion.
 static void *player_worker(void *unused) {
@@ -237,7 +298,8 @@ static void *player_worker(void *unused) {
 			pthread_cond_wait(&player_wakeup, &lock);
 		run_dual_job(&player_job, NULL);
 		if (first) {
-			setpriority(PRIO_PROCESS, 0, 15);
+			// Ahead of list thumbnails (nice 10), below playback and UI.
+			setpriority(PRIO_PROCESS, 0, 5);
 			first = false;
 		}
 	}
@@ -285,7 +347,7 @@ static void *worker(void *arg) {
 
 		pthread_mutex_lock(&lock);
 
-		while (!retired_count && !warm_count && next_pending() < 0 &&
+		while (!retired_count && !warm_count && !backdrop_source.pixels && next_pending() < 0 &&
 			   !(!dedicated && player_job.pending && !player_job.running) && !(saver_job.pending && !saver_job.running) &&
 			   !(frame_job.pending && !frame_job.running)) {
 			pthread_cond_wait(&wakeup, &lock);
@@ -295,6 +357,11 @@ static void *worker(void *arg) {
 		// at; it goes before any list thumbnail.
 		if (!dedicated && player_job.pending && !player_job.running) {
 			run_dual_job(&player_job, NULL); // returns unlocked
+			continue;
+		}
+
+		if (backdrop_source.pixels) {
+			finish_player_backdrop();
 			continue;
 		}
 
@@ -391,6 +458,7 @@ void coverloader_start(void) {
 		pthread_mutex_unlock(&lock);
 		return;
 	}
+	shared = true;
 	pthread_detach(thread);
 	pthread_mutex_unlock(&lock);
 }
@@ -494,6 +562,10 @@ bool coverloader_take(int slot_index, cover_image_t *out, bool *finished) {
 // Called with the lock held: forgets whatever the job holds.
 static void dual_discard(dual_job_t *job) {
 	job->generation++;
+	if (job == &player_job) {
+		defer_free(backdrop_source.pixels);
+		backdrop_source = (cover_image_t){0};
+	}
 	job->pending = false;
 
 	if (job->done) {

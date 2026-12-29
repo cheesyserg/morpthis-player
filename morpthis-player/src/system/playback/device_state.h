@@ -131,6 +131,8 @@ void device_state_set_folder_chaining(bool on);
 // User-initiated skip to the next/previous track in the folder queue. Start
 // the new track and return true (optionally copying its path into out_path);
 // return false if the queue is empty.
+// GUI thread, after queue resolution and before metadata I/O.
+void device_state_set_track_start_hook(void (*hook)(const char *));
 bool device_state_next(char *out_path, size_t out_size);
 bool device_state_prev(char *out_path, size_t out_size);
 

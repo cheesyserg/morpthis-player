@@ -567,6 +567,15 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 // how many times each track has been listened to.
 // ---------------------------------------------------------------------------
 
+typedef struct {
+	char path[512];
+	char name[256];
+	char artist[256];
+} library_play_t;
+
+// Flush the skip history with one journal commit.
+void library_record_plays(const library_play_t *plays, int count);
+
 // Records one play of `path`, updating the cached title and artist when given.
 void library_record_play(const char *path, const char *name, const char *artist);
 

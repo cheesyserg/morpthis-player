@@ -1707,17 +1707,25 @@ static bool player_cache_key(const char *path, int w, int h, char key[32], uint6
 static bool thumb_db_load(const char *key, cover_image_t *out, bool *has_image);
 static void thumb_db_store(const char *key, const cover_image_t *img, bool has_image);
 
-bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, cover_image_t *cover_out,
-							  int backdrop_w, int backdrop_h, cover_image_t *backdrop_out, cover_identity_t *identity) {
-	if (cover_out)
-		memset(cover_out, 0, sizeof(*cover_out));
-	if (backdrop_out)
-		memset(backdrop_out, 0, sizeof(*backdrop_out));
+void cover_player_backdrop(const cover_image_t *cover, int w, int h, cover_image_t *out) {
+	*out = (cover_image_t){0};
+	if (w <= 0 || h <= 0)
+		return;
+	if (tint_backdrop && !backdrop_from_bottom) {
+		make_tint(cover, w, h, out);
+		return;
+	}
+	raw_image_t raw = {.w = cover->dsc.header.w, .h = cover->dsc.header.h, .pixels = unpack_rgb(cover)};
+	if (raw.pixels) {
+		make_backdrop(&raw, w, h, backdrop_from_bottom, raw.w, raw.h, out);
+		raw_free(&raw);
+	}
+}
 
-	// Scan entries supply square sleeves. Keep portrait sleeves under a
-	// separate key and rebuild the reflected or frosted background from
-	// the displayed crop, using the same treatment as a fresh decode.
-	bool tinted = tint_backdrop && cover_out && backdrop_out && !backdrop_from_bottom;
+bool cover_load_player_sleeve(const char *filepath, int cover_w, int cover_h, cover_image_t *cover_out,
+							  cover_identity_t *identity, bool *store) {
+	*cover_out = (cover_image_t){0};
+	*store = false;
 	char source[1024], key[32];
 	uint64_t cache_key = artwork_key(filepath, cover_w, cover_h, false, source);
 	if (cover_out && cover_w > 0 && cover_h > 0 && cover_w <= 240 && cover_h <= 320) {
@@ -1741,15 +1749,6 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 		if (cached.pixels) {
 			*identity = (cover_identity_t){.cache_key = cache_key};
 			*cover_out = cached;
-			if (tinted) {
-				make_tint(cover_out, backdrop_w, backdrop_h, backdrop_out);
-			} else if (backdrop_out) {
-				raw_image_t raw = {.w = cover_w, .h = cover_h, .pixels = unpack_rgb(&cached)};
-				if (raw.pixels) {
-					make_backdrop(&raw, backdrop_w, backdrop_h, backdrop_from_bottom, cover_w, cover_h, backdrop_out);
-					raw_free(&raw);
-				}
-			}
 			return true;
 		}
 		// Said out loud because a miss here is the difference between a track
@@ -1761,58 +1760,20 @@ bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, co
 		fprintf(stderr, "cover: sleeve %dx%d requires source artwork\n", cover_w, cover_h);
 	}
 
-	// One decode feeds both images: the expensive part is the JPEG, not the
-	// scaling, so a track change decodes once rather than twice.
-	image_request_t reqs[2] = {0}; // a caller may want neither image
-	cover_image_t results[2];
-	int n = 0;
-	int cover_index = -1, backdrop_index = -1;
-
-	if (cover_out) {
-		cover_index = n;
-		reqs[n++] = (image_request_t){.w = cover_w, .h = cover_h, .fit = COVER_FIT_COVER, .backdrop = false};
-	}
-	if (backdrop_out && !tinted) {
-		backdrop_index = n;
-		// With from_bottom the band is cut out of the cover's own crop (see
-		// make_backdrop), so the cover's box travels with the request; without
-		// one asked for there is nothing to continue and the band takes the
-		// foot of the source whole.
-		reqs[n++] = (image_request_t){.w = backdrop_w, .h = backdrop_h, .fit = COVER_FIT_COVER, .backdrop = true,
-									  .from_bottom = backdrop_from_bottom,
-									  .over_w = backdrop_from_bottom && cover_out ? cover_w : 0,
-									  .over_h = backdrop_from_bottom && cover_out ? cover_h : 0};
-	}
-
-	// Decode the same representative that supplied the cache key.
-	// A track-specific fallback must never overwrite the shared sleeve.
-	cover_build_t built = build_from_sources(source, false, reqs, n, results, identity);
+	image_request_t request = {.w = cover_w, .h = cover_h, .fit = COVER_FIT_COVER};
+	// Only cache a decode of the representative under the album key.
+	cover_build_t built = build_from_sources(source, false, &request, 1, cover_out, identity);
 	if ((built == COVER_BUILD_NONE || built == COVER_BUILD_FAILED) && strcmp(source, filepath)) {
 		cache_key = 0;
-		built = build_from_sources(filepath, false, reqs, n, results, identity);
+		built = build_from_sources(filepath, false, &request, 1, cover_out, identity);
 	}
 	if (built == COVER_BUILD_REUSED)
 		return true;
 	identity->cache_key = cache_key;
-	bool ok = (built == COVER_BUILD_OK);
-
-	// A sleeve decoded here is the same picture the scan pass would have written,
-	// so keep it: the next track of this album costs a read, and a scan that has
-	// already run and skipped this one is filled in.
-	if (ok && cover_index >= 0 && results[cover_index].pixels)
-		artcache_store(cache_key, false, &results[cover_index], NULL);
-	else if (built == COVER_BUILD_NONE && !strcmp(source, filepath))
+	*store = cache_key && built == COVER_BUILD_OK && cover_out->pixels;
+	if (built == COVER_BUILD_NONE && !strcmp(source, filepath))
 		artcache_store(cache_key, false, NULL, NULL);
-
-	// A missing backdrop is survivable; the controls just stay plain.
-	if (cover_index >= 0)
-		*cover_out = results[cover_index];
-	if (backdrop_index >= 0)
-		*backdrop_out = results[backdrop_index];
-	if (ok && tinted)
-		make_tint(cover_out, backdrop_w, backdrop_h, backdrop_out);
-
-	return ok;
+	return built == COVER_BUILD_OK;
 }
 
 void cover_free(cover_image_t *img) {

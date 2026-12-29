@@ -389,7 +389,7 @@ static void refresh_clock(void) {
 // What refresh_content() last drew, so the tick below can tell an idle moment
 // from a track that changed while the screensaver was up.
 static char shown_file[512];
-static const void *shown_cover;
+static const void *shown_cover, *shown_backdrop;
 static uint32_t shown_serial; // the player's, so a new picture on the same pointer is noticed
 
 // Runs while the screensaver is up. The clock is the obvious reason, but the
@@ -418,7 +418,7 @@ static void clock_timer_cb(lv_timer_t *timer) {
 
 	const char *now = state.current_file;
 	if (framed_arrived || strcmp(now, shown_file) != 0 || cover != shown_cover ||
-		player_cover_serial() != shown_serial) {
+		player_cover_serial() != shown_serial || player_backdrop_image() != shown_backdrop) {
 		refresh_content(); // refreshes the clock on its way through
 		return;
 	}
@@ -664,6 +664,7 @@ static void refresh_content(void) {
 	// the artwork landing after this, since the player swaps pictures behind an
 	// address that never moves.
 	shown_cover = player_cover_image();
+	shown_backdrop = player_backdrop_image();
 	shown_serial = player_cover_serial();
 
 	if (source == SCREENSAVER_SOURCE_IMAGES) {
@@ -845,7 +846,7 @@ void screensaver_release_artwork(void) {
 
 	// Whatever was on screen is gone; the tick above has to see a difference
 	// so it puts the new track's picture up rather than leaving black.
-	shown_cover = NULL;
+	shown_cover = shown_backdrop = NULL;
 	shown_file[0] = '\0';
 	// Whatever happens next, nothing here may still be pointing at the
 	// player's buffers when it frees them -- the page behind a framed sleeve

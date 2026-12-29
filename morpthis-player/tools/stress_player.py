@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--cycles", type=int, default=4)
     parser.add_argument("--layout", type=int, choices=range(5), default=0)
     parser.add_argument("--batch", type=int, choices=(50, 100, 200), default=200)
+    parser.add_argument("--buttons", action="store_true", help="Measure real player Next and Previous actions")
     parser.add_argument("--overlap", action="store_true", help="Scroll while the first artwork pass runs")
     parser.add_argument("--binary", default="./morpthis_player_host")
     args = parser.parse_args()
@@ -59,6 +60,8 @@ def main():
         generate(card, args.albums, args.tracks)
         env = dict(os.environ, MORPTHIS_CONFIG=str(config), MORPTHIS_SD_ROOT=tmp,
                    MORPTHIS_STRESS_CARD=tmp, MORPTHIS_SCAN_BATCH=str(args.batch), MORPTHIS_PANEL="240x320", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software")
+        if args.buttons:
+            env["MORPTHIS_BUTTONS"] = "1"
         if args.overlap:
             env["MORPTHIS_OVERLAP"] = "1"
         with tempfile.TemporaryFile() as log:

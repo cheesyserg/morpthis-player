@@ -79,7 +79,8 @@ bool coverloader_take(int slot, cover_image_t *out, bool *finished);
 
 // Reuse matching artwork. The callback runs on the GUI thread. Polling
 // remains available if the UI queue fills. A finished success with no
-// pixels means the existing pair should stay on screen.
+// pixels means the existing pair should stay on screen. The sleeve may
+// arrive first, followed by a second success with just backdrop pixels.
 void coverloader_request_player(const char *path, int cover_w, int cover_h, int backdrop_w, int backdrop_h,
 								cover_identity_t shown, void (*ready)(void *));
 bool coverloader_take_player(cover_image_t *cover, cover_image_t *backdrop, bool *finished, cover_identity_t *id);

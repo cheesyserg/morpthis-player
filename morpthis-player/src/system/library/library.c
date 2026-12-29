@@ -7509,7 +7509,7 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 // Play counts
 // ---------------------------------------------------------------------------
 
-void library_record_play(const char *path, const char *name, const char *artist) {
+static void record_play_locked(const char *path, const char *name, const char *artist) {
 	if (!path || !path[0]) {
 		return;
 	}
@@ -7521,7 +7521,6 @@ void library_record_play(const char *path, const char *name, const char *artist)
 	}
 	const char *safe_artist = artist ? artist : "";
 
-	pthread_mutex_lock(&db_lock);
 	if (db) {
 		sqlite3_stmt *stmt = NULL;
 		bool updated = false;
@@ -7561,6 +7560,24 @@ void library_record_play(const char *path, const char *name, const char *artist)
 			play_counts_rev++;
 		}
 	}
+}
+
+void library_record_play(const char *path, const char *name, const char *artist) {
+	pthread_mutex_lock(&db_lock);
+	record_play_locked(path, name, artist);
+	pthread_mutex_unlock(&db_lock);
+}
+
+void library_record_plays(const library_play_t *plays, int count) {
+	if (!plays || count <= 0)
+		return;
+	pthread_mutex_lock(&db_lock);
+	// The scanner can already own a transaction on this connection.
+	bool batch = db && count > 1 && sqlite3_get_autocommit(db) && exec("BEGIN");
+	for (int i = 0; i < count; ++i)
+		record_play_locked(plays[i].path, plays[i].name, plays[i].artist);
+	if (batch && !exec("COMMIT"))
+		exec("ROLLBACK");
 	pthread_mutex_unlock(&db_lock);
 }
 

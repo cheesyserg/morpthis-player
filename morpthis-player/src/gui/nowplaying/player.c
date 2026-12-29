@@ -834,7 +834,8 @@ static void set_progress_label(double current_secs, double total_secs) {
 // True while a decode is in flight at the worker.
 static bool cover_request_outstanding;
 static uint32_t cover_requested_at;
-static lv_timer_t *warm_timer;
+static lv_timer_t *warm_timer, *secondary_timer;
+static bool lyrics_blur_due;
 static bool neighbors_queued;
 
 static void warm_timer_cb(lv_timer_t *timer) {
@@ -844,16 +845,17 @@ static void warm_timer_cb(lv_timer_t *timer) {
 		return;
 	}
 	if (neighbors_queued || cover_request_outstanding || sheet_travelling ||
-		lv_display_get_inactive_time(NULL) < 500)
+		(!sheet_open && lv_display_get_inactive_time(NULL) < 500))
 		return;
 	neighbors_queued = true;
+	lv_timer_set_period(timer, 500);
 	// The playlist belongs to the GUI thread. Pass only copied paths.
 	int pos = playlist_current_index();
-	if (pos >= 0) {
+	int count = playlist_count();
+	if (pos >= 0 && count > 1) {
 		char prev[512] = {0}, next[512] = {0};
-		if (pos > 0)
-			playlist_path_at(pos - 1, prev, sizeof(prev));
-		playlist_peek_auto(next, sizeof(next));
+		playlist_path_at((pos + count - 1) % count, prev, sizeof(prev));
+		playlist_path_at((pos + 1) % count, next, sizeof(next));
 		coverloader_warm(prev, next);
 	}
 }
@@ -1530,6 +1532,7 @@ static void lyrics_arrived(void *user) {
 
 static void *lyrics_worker(void *arg) {
 	lyrics_job_t *job = arg;
+	thread_be_low_priority(NULL);
 	job->found = lyrics_load(job->path, job->title, &job->lyrics);
 	if (!gui_post(lyrics_arrived, job)) {
 		lyrics_free(&job->lyrics);
@@ -1568,11 +1571,20 @@ static void lyrics_request(const device_state_t *state) {
 	if (strcmp(state->current_file, lyrics_path) == 0) {
 		return;
 	}
+	// Invalidate the previous track immediately, even when reading the
+	// new tag is deferred. A late lyrics job must not re-enable old words.
+	if (lyrics_path[0]) {
+		lyrics_path[0] = 0;
+		lyrics_free(&lyrics_cur);
+		lyrics_loaded = false;
+		lyrics_generation++;
+		lyrics_fill();
+	}
+	if (secondary_timer && sheet_open && !lyrics_on_screen() &&
+		(cover_request_outstanding || lv_tick_elaps(cover_requested_at) < 150))
+		return;
 	snprintf(lyrics_path, sizeof(lyrics_path), "%s", state->current_file);
-	lyrics_free(&lyrics_cur);
-	lyrics_loaded = false;
 	lyrics_generation++;
-	lyrics_fill();
 
 	lyrics_job_t *job = calloc(1, sizeof(*job));
 	if (!job) {
@@ -2218,6 +2230,7 @@ static void lyrics_bg_arrived(void *user) {
 }
 
 static void *lyrics_bg_worker(void *arg) {
+	thread_be_low_priority(NULL);
 	lyrics_bg_job_t *job = arg;
 	cover_blur_fill(&job->src, job->w, job->h, &job->out);
 	cover_free(&job->src);
@@ -2232,6 +2245,7 @@ static void *lyrics_bg_worker(void *arg) {
 // with it while the words are up.
 static void lyrics_bg_forget(void) {
 	lyrics_bg_generation++;
+	lyrics_blur_due = false;
 	if (lyrics_look_on && !layout_studio_now) {
 		lyrics_look(false);
 	}
@@ -3433,11 +3447,13 @@ static void reload_cover(const char *filepath) {
 		cover_requested_at = lv_tick_get();
 		neighbors_queued = false;
 		if (warm_timer) {
+			lv_timer_set_period(warm_timer, sheet_open ? 80 : 500);
 			lv_timer_reset(warm_timer);
 			lv_timer_resume(warm_timer);
 		}
 		coverloader_request_player(filepath, cover_w, cover_h, backdrop_w,
-								   backdrop_is_full ? backdrop_studio_h : backdrop_h, cover_shown_id, apply_cover_result);
+								   backdrop_is_full ? backdrop_studio_h : backdrop_h,
+								   current_backdrop.pixels ? cover_shown_id : (cover_identity_t){0}, apply_cover_result);
 		cover_request_outstanding = true;
 	} else {
 		player_release_artwork();
@@ -3464,6 +3480,11 @@ static void refresh_cover(const char *filepath) {
 	reload_cover(filepath);
 }
 
+static void start_visible_cover(const char *file) {
+	if (sheet_open && power_screen_is_on())
+		refresh_cover(file);
+}
+
 void player_release_artwork(void) {
 	if (!cover_img) {
 		return;
@@ -3486,11 +3507,35 @@ void player_refresh_artwork(void) {
 
 // Called on the UI thread after the worker posts, on sheet arrival,
 // and as a fallback on the progress poll if the post queue was full.
+static void install_backdrop(cover_image_t new_backdrop) {
+	// Taken unconditionally, so a new sleeve with no blur behind it cannot
+	// leave the last record's on the page.
+	current_backdrop = new_backdrop;
+	if (current_backdrop.pixels) {
+		current_backdrop.dsc.data = current_backdrop.pixels;
+		if (backdrop_is_band) {
+			// Immersive's frost: the band stands over the picture itself,
+			// at the foot of the screen under the deck, rather than behind
+			// a page or a block (immersive_blur_apply).
+			immersive_blur_apply();
+		} else if (backdrop_full) {
+			// The screen-sized copy goes behind the whole page; the deck
+			// is clear and shows it through (full_backdrop_apply).
+			full_backdrop_apply();
+		} else {
+			lv_obj_set_style_bg_image_src(player_menu, &current_backdrop.dsc, 0);
+		}
+	} else {
+		// A sleeve decoded but no blur to go with it: the page underneath
+		// changed, so the last record's comes down.
+		lv_obj_set_style_bg_image_src(player_menu, NULL, 0);
+		full_backdrop_apply();
+		immersive_blur_apply();
+	}
+}
+
 static void apply_cover_result(void *unused) {
 	(void)unused;
-	if (!cover_request_outstanding) {
-		return;
-	}
 
 	// The sheet is in the air. A picture landing now is a full-panel repaint
 	// stacked on one of the animation's own frames, which is the one thing that
@@ -3507,6 +3552,18 @@ static void apply_cover_result(void *unused) {
 
 	if (!finished) {
 		return; // still decoding; the placeholder stays up
+	}
+	if (has_cover && !new_cover.pixels && new_backdrop.pixels) {
+		// The sleeve was already presented. Only update the matching
+		// backdrop, without repainting the title or incrementing the serial.
+		uint8_t *old = current_backdrop.pixels;
+		install_backdrop(new_backdrop);
+		if (layout_studio_now)
+			studio_refresh_cover();
+		if (lyrics_progress > 0)
+			lyrics_look(true);
+		coverloader_retire(old, NULL);
+		return;
 	}
 	cover_request_outstanding = false;
 	DEBUG_ERR("cover: %s in %u ms from request to UI\n",
@@ -3533,30 +3590,7 @@ static void apply_cover_result(void *unused) {
 
 		cover_show(true);
 
-		// Taken unconditionally, so a new sleeve with no blur behind it cannot
-		// leave the last record's on the page.
-		current_backdrop = new_backdrop;
-		if (current_backdrop.pixels) {
-			current_backdrop.dsc.data = current_backdrop.pixels;
-			if (backdrop_is_band) {
-				// Immersive's frost: the band stands over the picture itself,
-				// at the foot of the screen under the deck, rather than behind
-				// a page or a block (immersive_blur_apply).
-				immersive_blur_apply();
-			} else if (backdrop_full) {
-				// The screen-sized copy goes behind the whole page; the deck
-				// is clear and shows it through (full_backdrop_apply).
-				full_backdrop_apply();
-			} else {
-				lv_obj_set_style_bg_image_src(player_menu, &current_backdrop.dsc, 0);
-			}
-		} else {
-			// A sleeve decoded but no blur to go with it: the page underneath
-			// changed, so the last record's comes down.
-			lv_obj_set_style_bg_image_src(player_menu, NULL, 0);
-			full_backdrop_apply();
-			immersive_blur_apply();
-		}
+		install_backdrop(new_backdrop);
 
 		// The sleeve's own colour first, and only then the chrome: what
 		// set_over_cover() paints is then painted in it straight away, with no
@@ -3569,7 +3603,14 @@ static void apply_cover_result(void *unused) {
 		paint_alt_tint();
 
 		// The words' background, ready before they are pulled in.
-		lyrics_bg_prepare();
+		if (lyrics_on_screen() || !secondary_timer) {
+			lyrics_blur_due = false;
+			lyrics_bg_prepare();
+		} else {
+			lyrics_blur_due = true;
+			lv_timer_reset(secondary_timer);
+			lv_timer_resume(secondary_timer);
+		}
 
 		// Nothing is invalidated here by hand. Every widget that changed has
 		// already invalidated itself -- the sleeve with its source and its size,
@@ -3601,7 +3642,16 @@ static void apply_cover_result(void *unused) {
 	if (layout_studio_now) {
 		studio_refresh_cover();
 	}
-	// No artwork: the placeholder is already showing.
+	// Wake the existing display timer once per settled skip. Avoid extra
+	// full-panel flushes during a held-button burst or sheet animation.
+	static uint32_t last_wake;
+	if (sheet_open && power_screen_is_on() && lv_tick_elaps(last_wake) >= 33) {
+		lv_timer_t *refresh = lv_display_get_refr_timer(lv_display_get_default());
+		if (refresh) {
+			last_wake = lv_tick_get();
+			lv_timer_ready(refresh);
+		}
+	}
 }
 
 // The artwork the player has already decoded for the loaded track, lent to
@@ -3623,12 +3673,9 @@ const lv_image_dsc_t *player_backdrop_image(void) {
 	return current_backdrop.pixels ? &current_backdrop.dsc : NULL;
 }
 
-// Only while there are pixels to go with it. cover_shown_path moves to the next
-// track before the loader has said whether that track's picture is the same
-// one (see refresh_cover); in that gap it already names the track whose
-// artwork is about to be up, which is the picture a caller asking now wants.
+// While a skip is pending the old pixels and the new path do not match.
 const char *player_cover_path(void) {
-	return current_cover.pixels && cover_shown_path[0] ? cover_shown_path : NULL;
+	return !cover_request_outstanding && current_cover.pixels && cover_shown_path[0] ? cover_shown_path : NULL;
 }
 
 static void update_repeat_button(void);
@@ -3680,18 +3727,30 @@ static void player_refresh_theme(void) {
 	}
 }
 
-// Refreshes the now-playing info (title + artist) from the current
-// device state and resets the per-track length cache. Used both when the user
-// picks a file and when playback auto-advances to a new track.
-static void refresh_now_playing(void) {
-	current_total_length = 0; // unknown until the playback thread reports it
-
-	// The library lists carry an accent mark on the playing track (and on the
-	// album and artist it belongs to). This is the one place every track
-	// change goes through, so it is where they are told.
+static void refresh_playmarks(void) {
 	medialist_notify_now_playing();
 	browser_notify_now_playing();
 	trackmenu_notify_now_playing();
+}
+
+// Collapse off-screen work across a burst of skips.
+static void secondary_timer_cb(lv_timer_t *timer) {
+	if (cover_request_outstanding || sheet_travelling)
+		return;
+	lv_timer_pause(timer);
+	refresh_playmarks();
+	device_state_t state;
+	device_state_get(&state);
+	lyrics_request(&state);
+	if (lyrics_blur_due) {
+		lyrics_blur_due = false;
+		lyrics_bg_prepare();
+	}
+}
+
+// Refresh the visible player first on manual and automatic advances.
+static void refresh_now_playing(void) {
+	current_total_length = 0; // unknown until the playback thread reports it
 
 	// Wind the progress display back to the start straight away, so the bar
 	// never sits at the previous track's position while the new one loads. The
@@ -3715,6 +3774,7 @@ static void refresh_now_playing(void) {
 	apply_audiobook_mode(audiobook_is_playing());
 
 	const char *file = state.current_file;
+	refresh_cover(file);
 	const char *slash = strrchr(file, '/');
 	scrolltext_set(song_title_label, state.metadata.title[0] ? state.metadata.title : (slash ? slash + 1 : file));
 
@@ -3727,9 +3787,15 @@ static void refresh_now_playing(void) {
 	update_fav_button();
 	update_format_label(&state);
 
+	// A warm sleeve can already be ready before this event returns.
+	apply_cover_result(NULL);
+	if (sheet_open && secondary_timer) {
+		lv_timer_reset(secondary_timer);
+		lv_timer_resume(secondary_timer);
+	} else {
+		refresh_playmarks();
+	}
 	lyrics_request(&state);
-
-	refresh_cover(file);
 }
 
 static void update_fav_button(void);
@@ -4370,7 +4436,7 @@ static void progress_slider_timer_cb(lv_timer_t *timer) {
 	// The play count and the queue position a track start noted: card writes,
 	// and this is the pass with nothing else to do -- except while the sheet is
 	// moving, which is precisely a pass with something to do.
-	if (!sheet_travelling) {
+	if (!sheet_travelling && !cover_request_outstanding) {
 		device_state_bookkeeping_tick();
 	}
 }
@@ -5150,6 +5216,10 @@ void player_init(gui_config_t *cfg) {
 	// The artwork decodes on the shared worker; make sure it exists before
 	// the first track can be started. Safe to call more than once.
 	coverloader_start();
+	device_state_set_track_start_hook(start_visible_cover);
+	secondary_timer = lv_timer_create(secondary_timer_cb, 180, NULL);
+	if (secondary_timer)
+		lv_timer_pause(secondary_timer);
 	warm_timer = lv_timer_create(warm_timer_cb, 500, NULL);
 	if (warm_timer)
 		lv_timer_pause(warm_timer);

@@ -100,3 +100,29 @@ The walk time for a full rebuild is the traversal time less tag, insert and
 batch commit time. The incremental walk includes comparing names and file
 attributes. The artwork line reports decode and sync times. Repeat during
 playback to check for underruns. No physical card results are included.
+
+## Timing Next and Previous on the player sheet
+
+Run `taskset -c 0 python3 tools/stress_player.py --buttons --layout 3 --albums 384 --cycles 1`
+to exercise the player controls. Each cycle loads a queue from 16 albums
+and repeats 12 forward and 12 reverse steps six times. Presses are 65 ms
+apart, with a wait for the previous cover, refresh and backdrop to settle.
+Additional cycles select other tracks from the same albums. The default
+stress mode remains the faster 5 ms burst test for superseded requests.
+
+The timer starts before invoking the same handlers used by the buttons.
+The first metric ends when the player exposes the correct RGB565 pixels.
+The second ends at the first LVGL refresh-ready event with the new cover.
+The test uses cached artwork, silent WAVs and a software display. It does
+not include physical touch sampling or LCD scanout.
+
+| Immersive, 144 presses | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: |
+| Previous player, artwork ready | 2 ms | 3 ms | 27 ms |
+| Previous player, refresh ready | 17 ms | 18 ms | 41 ms |
+| Cover first, artwork ready | 1 ms | 2 ms | 4 ms |
+| Cover first, refresh ready | 1 ms | 2 ms | 4 ms |
+
+These individual measurements used a 2,304-track card. The previous
+player was c12c067 with the button driver added. Actual latency varies
+with scheduling, storage and whether a cold decode is needed.

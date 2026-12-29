@@ -61,17 +61,17 @@ typedef struct {
 	uint64_t source;
 } cover_identity_t;
 
-// Decodes the artwork once and builds both images the player screen needs: the
-// artwork itself, and the upside-down blurred copy drawn behind the controls.
-// On reuse, returns true with empty images and the existing identity.
-bool cover_load_player_images(const char *filepath, int cover_w, int cover_h, cover_image_t *cover_out,
-							  int backdrop_w, int backdrop_h, cover_image_t *backdrop_out, cover_identity_t *identity);
+// The foreground worker only resolves the sleeve. The shared worker
+// derives the backdrop from that same crop and stores cold results.
+bool cover_load_player_sleeve(const char *path, int w, int h, cover_image_t *out,
+							  cover_identity_t *identity, bool *store);
+void cover_player_backdrop(const cover_image_t *cover, int w, int h, cover_image_t *out);
 
 // The two pictures the screensaver needs from one photograph: the picture
 // itself filling the screen, and the blurred block along the bottom that the
 // clock and the track name sit on.
 //
-// Not cover_load_player_images() with different numbers: there the blurred
+// Not cover_load_player_sleeve() with different numbers: there the blurred
 // block sits BELOW the artwork and is a mirrored centre crop of it, while here
 // it sits ON TOP of a picture that fills the whole screen, so it has to be the
 // bottom band of that same picture, blurred and the right way up. Anything

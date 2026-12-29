@@ -158,16 +158,10 @@ static bool restored_uncounted;
 // Bounded, and the queue is coalesced -- twenty skips in two seconds are one
 // queue write, because only the latest position is worth anything.
 // ---------------------------------------------------------------------------
-#define PENDING_PLAYS_MAX 8
+#define PENDING_PLAYS_MAX 16
 #define BOOKKEEPING_DELAY_MS 400
 
-typedef struct {
-	char path[512];
-	char name[256];
-	char artist[256];
-} pending_play_t;
-
-static pending_play_t pending_plays[PENDING_PLAYS_MAX];
+static library_play_t pending_plays[PENDING_PLAYS_MAX];
 static int pending_play_count;
 static bool queue_save_pending;
 static uint32_t bookkeeping_since; // when the oldest unwritten item was noted
@@ -191,9 +185,7 @@ static void bookkeeping_note(void) {
 
 static void device_state_bookkeeping_flush(void);
 
-// Counts the play later, or on the spot if the queue of them is full -- eight
-// track starts inside the delay -- which is there to keep the array from
-// growing rather than as a path anyone takes.
+// Queue ordinary skips and bound memory even on a held hardware key.
 static void record_current_track_play(void) {
 	if (!current_metadata_file[0] || audiobook_is_playing()) {
 		return;
@@ -205,11 +197,11 @@ static void record_current_track_play(void) {
 
 	// Copied, not pointed at: by the time this is written down the player is
 	// on a different track and current_metadata describes that one.
-	pending_play_t *p = &pending_plays[pending_play_count++];
+	bookkeeping_note();
+	library_play_t *p = &pending_plays[pending_play_count++];
 	snprintf(p->path, sizeof(p->path), "%s", current_metadata_file);
 	snprintf(p->name, sizeof(p->name), "%s", current_metadata.title);
 	snprintf(p->artist, sizeof(p->artist), "%s", current_metadata.artist);
-	bookkeeping_note();
 }
 
 void device_state_remember_restored(const char *path, double position) {
@@ -445,16 +437,14 @@ static void queue_save_now(void) {
 // flush records is the position the queue has by then, which is the only one
 // worth having.
 static void queue_persist(void) {
-	queue_save_pending = true;
 	bookkeeping_note();
+	queue_save_pending = true;
 }
 
 // Writes everything the bookkeeping above is holding. Safe to call at any time:
 // with nothing pending it does nothing at all.
 static void device_state_bookkeeping_flush(void) {
-	for (int i = 0; i < pending_play_count; i++) {
-		library_record_play(pending_plays[i].path, pending_plays[i].name, pending_plays[i].artist);
-	}
+	library_record_plays(pending_plays, pending_play_count);
 	pending_play_count = 0;
 
 	if (pending_meta_valid) {
@@ -528,6 +518,9 @@ static void apply_track_speed(void) {
 	}
 }
 
+static void (*track_start_hook)(const char *);
+void device_state_set_track_start_hook(void (*hook)(const char *)) { track_start_hook = hook; }
+
 // Loads metadata for `filepath` and starts playback, without touching the
 // folder queue. Shared by fresh selections, queue advances, and replays.
 //
@@ -563,6 +556,9 @@ static void load_and_play_at(const char *filepath, double position) {
 		current_metadata_file[sizeof(current_metadata_file) - 1] = '\0';
 	}
 
+	if (track_start_hook)
+		track_start_hook(current_metadata_file);
+
 	// The tags come from the card, not from the file: the scan parses every track
 	// once and leaves the result in the artwork's database, which is a stat and
 	// one row against the four or five file accesses metadata_read() makes. A
@@ -572,8 +568,8 @@ static void load_and_play_at(const char *filepath, double position) {
 		metadata_read(current_metadata_file, &current_metadata);
 		pending_meta = current_metadata;
 		snprintf(pending_meta_path, sizeof(pending_meta_path), "%s", current_metadata_file);
-		pending_meta_valid = true;
 		bookkeeping_note();
+		pending_meta_valid = true;
 	}
 	// Whether the loaded file is an audiobook is decided here, once per track
 	// change, and everything that dresses the player for one reads the answer
