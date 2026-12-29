@@ -75,6 +75,7 @@ static lv_obj_t *progress_slider;
 // Zero means use the original percentage width on the HiBy panels.
 static int compact_progress_width;
 static lv_obj_t *elapsed_label; // start of the track, under the left end of the bar
+#define UNKNOWN_DURATION "-:--"
 static lv_obj_t *remaining_label; // end of the track, under the right end
 // Where this track sits in the queue, between the two clocks: the row under the
 // bar had an empty middle and the question -- how much of this is left -- is the
@@ -822,8 +823,12 @@ static void set_progress_label(double current_secs, double total_secs) {
 	uint32_t remaining = whole_seconds(view_length);
 	if (remaining != remaining_shown_secs) {
 		remaining_shown_secs = remaining;
-		formatDoubleSeconds(view_length, progress_label_text, sizeof(progress_label_text));
-		lv_label_set_text(remaining_label, progress_label_text);
+		if (view_length > 0) {
+			formatDoubleSeconds(view_length, progress_label_text, sizeof(progress_label_text));
+			lv_label_set_text(remaining_label, progress_label_text);
+		} else {
+			lv_label_set_text_static(remaining_label, UNKNOWN_DURATION);
+		}
 	}
 
 	// Written from here because this is the one place that runs on every poll
@@ -3662,6 +3667,20 @@ static void apply_cover_result(void *unused) {
 const lv_image_dsc_t *player_cover_image(void) { return current_cover.pixels ? &current_cover.dsc : NULL; }
 
 #ifdef HOST_BUILD
+bool player_test_duration_labels(void) {
+	set_progress_label(0, 0);
+	bool ok = !strcmp(lv_label_get_text(elapsed_label), "0:00") &&
+			  !strcmp(lv_label_get_text(remaining_label), "-:--");
+	set_progress_label(0, 183);
+	ok = ok && !strcmp(lv_label_get_text(remaining_label), "3:03");
+	set_progress_label(0, 0);
+	ok = ok && !strcmp(lv_label_get_text(remaining_label), "-:--");
+	set_progress_label(0, 0.5);
+	ok = ok && !strcmp(lv_label_get_text(remaining_label), "0:00");
+	set_progress_label(0, 0);
+	return ok && !strcmp(lv_label_get_text(remaining_label), "-:--");
+}
+
 bool player_artwork_pending(void) {
 	return cover_request_outstanding;
 }
@@ -5534,7 +5553,7 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_align(elapsed_label, LV_ALIGN_LEFT_MID);
 
 	remaining_label = lv_label_create(below_slider_group);
-	lv_label_set_text(remaining_label, "0:00");
+	lv_label_set_text_static(remaining_label, UNKNOWN_DURATION);
 	lv_obj_add_style(remaining_label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(remaining_label, bp_time_font(), 0);
 	lv_obj_set_align(remaining_label, LV_ALIGN_RIGHT_MID);

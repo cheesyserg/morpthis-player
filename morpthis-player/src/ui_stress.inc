@@ -50,6 +50,10 @@ static bool stress_begin(int fd, char **args, const char *card) {
 	if (!card || strncmp(card, "/tmp/", 5) || stress_albums < 32 || stress_tracks < 1 ||
 		!getenv("MORPTHIS_STRESS_CARD") || strcmp(card, getenv("MORPTHIS_STRESS_CARD")))
 		return false;
+	if (!player_test_duration_labels()) {
+		dprintf(fd, "STRESS duration label check failed\n");
+		return false;
+	}
 	stress_start = lv_tick_get();
 	stress_buttons = getenv("MORPTHIS_BUTTONS") != NULL;
 	stress_scan_only = getenv("MORPTHIS_SCAN_ONLY") != NULL;

@@ -9,6 +9,7 @@
 extern lv_obj_t *player_screen;
 
 #ifdef HOST_BUILD
+bool player_test_duration_labels(void);
 bool player_artwork_pending(void);
 #endif
 
